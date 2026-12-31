@@ -7,12 +7,15 @@
 <p align="center">
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a> &nbsp; | &nbsp;
   <a href="docs/cumap/building-windows.md">Build</a> ·
+  <a href="#camera-models">360° panoramas &amp; fisheye</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/cumap/benchmarks.md">Benchmarks</a> ·
   <a href="#star-history">Star History</a>
 </p>
 
 **cuMAP** is a native Windows fork of [COLMAP](https://github.com/colmap/colmap) that uses [NVIDIA cuNLS](https://github.com/nvidia-isaac/cuNLS) for local and global bundle adjustment and camera pose refinement. Keep your existing COLMAP database, camera models and sparse reconstruction files. Choose the solver in Studio or select individual stages on the command line.
+
+Use **360° panoramas** directly in spherical SfM with cuNLS acceleration for bundle adjustment and pose refinement. For **fisheye images**, use the calibrated lens model with Ceres. [Choose a camera model](#camera-models).
 
 [![cuMAP Studio displaying the South Building sparse model, reconstructed camera positions and scene controls](docs/cumap/studio/model-en.png)](docs/cumap/studio/model-en.png)
 
@@ -33,6 +36,22 @@
 These are five-run medians from the Windows CLI on one RTX 4070 Ti SUPER. Both builds used CUDA SIFT and exhaustive matching. The baseline used CPU Ceres. The comparison includes cuMAP's other pipeline optimizations. “Zero registration loss” refers to the set of registered images in these tests. All 45 paired comparisons on the three scenes passed the quality checks. Point counts and coordinates can differ, and the largest difference in median end-to-end reprojection RMSE was 0.00056 px. Absolute 3D accuracy requires independent ground truth.
 
 The fourth dataset, **Graham Hall**, completed standalone BA only. The upstream mapper hit the two-hour limit, so all three averages above use the same three complete scenes. See [test conditions and limitations](docs/cumap/benchmarks.md) and the [50 paired measurements](docs/cumap/benchmark-summary.csv).
+
+## Camera models
+
+In Studio, choose the camera model under **Processing → Feature extraction**. On the CLI, set `--ImageReader.camera_model` during `feature_extractor` and choose the solver when running `mapper`. Existing databases already store the camera model.
+
+| Input | Camera model | Bundle adjustment and pose refinement |
+|:--|:--|:--|
+| Stitched 360° × 180° panorama, usually 2:1 | `EQUIRECTANGULAR` | cuNLS or Ceres |
+| Individual fisheye images | `OPENCV_FISHEYE`, `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE` and [other fisheye models](doc/cameras.rst) | Ceres · `--CuMap.mode off` |
+| Perspective images | `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV` | cuNLS or Ceres |
+
+**Panoramas.** Use the full panorama without cutting it into perspective views. The [cuNLS projection](src/cumap/factors/pixel_projection.cuh) uses fixed image dimensions and wraps horizontal errors across the seam. With `pose` enabled in strict mode, the [incremental mapper](src/colmap/sfm/incremental_mapper.cc) can also try GPU PnP RANSAC. It uses CPU PnP when the GPU estimate is unavailable or fails the inlier checks.
+
+**Fisheye.** For an OpenCV fisheye calibration, pass `fx,fy,cx,cy,k1,k2,k3,k4` in that order via `--ImageReader.camera_params`. For a raw dual-fisheye frame, split and calibrate the two views or stitch the frame into a full panorama first. Strict cuNLS BA rejects fisheye models.
+
+Separate synthetic BA checks converged for `EQUIRECTANGULAR` with cuNLS and `OPENCV_FISHEYE` with Ceres. Each retained 5 views, 100 points and 500 observations. The three-scene speedups above cover perspective photos only.
 
 ## Quick start
 

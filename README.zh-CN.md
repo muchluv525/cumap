@@ -7,12 +7,15 @@
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b> &nbsp; | &nbsp;
   <a href="docs/cumap/building-windows.md">编译指南</a> ·
+  <a href="#相机模型">360° 全景与鱼眼</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="docs/cumap/benchmarks.md">测试详情</a> ·
   <a href="#star-history">Star History</a>
 </p>
 
 **cuMAP** 在 [COLMAP](https://github.com/colmap/colmap) 的增量重建流程中接入 [NVIDIA cuNLS](https://github.com/nvidia-isaac/cuNLS)，用 GPU 加速局部和全局光束法平差（BA）以及相机位姿精化。已有的 COLMAP 数据库和稀疏模型可以直接使用。你可以在 Studio 里切换求解器，也可以在命令行指定加速阶段。
+
+**360° 全景图**可直接用于球面重建，支持 cuNLS 加速平差和位姿精化。**鱼眼图像**可按镜头标定模型使用 Ceres 重建。[如何选择相机模型和求解器](#相机模型)
 
 [![cuMAP Studio 中文界面，显示 South Building 的稀疏点云、相机位置与场景控制面板](docs/cumap/studio/model-zh.png)](docs/cumap/studio/model-zh.png)
 
@@ -33,6 +36,22 @@
 表中为同一台 RTX 4070 Ti SUPER 主机上 Windows 命令行版的五轮中位数。两版都使用 CUDA SIFT 和穷举匹配，原版使用 CPU Ceres。结果包含 cuMAP 的其他流程优化。三套场景的 45 组配对均通过质量检查。两版生成的点数和三维坐标可能不同，端到端重投影 RMSE 中位数最大差异为 0.00056 像素。绝对三维精度需要独立真值验证。
 
 第四套数据 **Graham Hall** 完成了独立 BA 对照。原版建图触发两小时超时限制，端到端测试未运行。为保持可比性，上图三项均值只统计完整跑完的三个场景。[测试条件与限制](docs/cumap/benchmarks.md) · [50 组配对原始测量值](docs/cumap/benchmark-summary.csv)
+
+## 相机模型
+
+在 Studio 的 **处理 → 特征提取** 中选择相机模型。使用命令行时，在 `feature_extractor` 阶段指定 `--ImageReader.camera_model`，运行 `mapper` 时再选择求解器。已有数据库会沿用其中记录的相机模型。
+
+| 输入图像 | 相机模型 | 光束法平差与位姿精化 |
+|:--|:--|:--|
+| 已拼接的 360° × 180° 等距柱状全景图，通常为 2:1 | `EQUIRECTANGULAR` | cuNLS 或 Ceres |
+| 单镜头鱼眼图像 | `OPENCV_FISHEYE`、`SIMPLE_RADIAL_FISHEYE`、`RADIAL_FISHEYE` 等[鱼眼模型](doc/cameras.rst) | Ceres · `--CuMap.mode off` |
+| 普通透视照片 | `SIMPLE_PINHOLE`、`PINHOLE`、`SIMPLE_RADIAL`、`RADIAL`、`OPENCV` | cuNLS 或 Ceres |
+
+**全景图**可以直接参与重建，无需切成多张透视图。[cuNLS 投影模型](src/cumap/factors/pixel_projection.cuh)固定图像宽高，计算水平误差时会处理左右接缝。在严格模式下启用 `pose` 后，[增量建图器](src/colmap/sfm/incremental_mapper.cc)还会在满足条件时尝试 GPU PnP RANSAC。若缺少初值或内点检查未通过，则使用 CPU PnP。
+
+**鱼眼图像**应使用与标定一致的相机模型。对于 `OPENCV_FISHEYE`，请通过 `--ImageReader.camera_params` 按 `fx,fy,cx,cy,k1,k2,k3,k4` 的顺序传入标定参数。原始双鱼眼画面可先拆成两个视图分别标定，也可先拼接为完整全景图。鱼眼模型暂不支持 cuNLS 平差，强制启用会报错。
+
+独立 BA 合成测试中，`EQUIRECTANGULAR` 配合 cuNLS、`OPENCV_FISHEYE` 配合 Ceres 均收敛，每组保留 5 个视图、100 个三维点和 500 条观测。上文三套场景的加速比只针对普通透视照片。
 
 ## 快速开始
 
