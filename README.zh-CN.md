@@ -39,7 +39,7 @@
 
 ## 稠密重建
 
-在 South Building 的 12 张去畸变图像上，CUDA PatchMatch 耗时从上一版 cuMAP 的 195.59 秒降至 **149.22 秒（1.31×）**。72 个稠密文件逐字节一致。单线程融合得到相同的 123,797 个点及可见性记录。使用同一份输入网格时，贴图后的网格与纹理图也完全一致。[测试条件与适用范围](docs/cumap/dense.md) · [双版本对照脚本](tools/cumap/compare_dense.py)
+在 South Building 的 12 张去畸变图像上，CUDA PatchMatch 耗时从 cuMAP `6da86fe` 的 133.38 秒降至 **44.94 秒（2.97×）**，采样到的进程专用显存峰值降低 13.5%。76 个文件逐字节一致，包括单线程融合得到的 123,797 个点、可见性记录，以及基于同一输入网格生成的纹理图和贴图网格。[测试条件与实测结果](docs/cumap/dense.md) · [双版本对照脚本](tools/cumap/compare_dense.py)
 
 ## 相机模型
 

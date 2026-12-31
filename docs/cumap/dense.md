@@ -8,7 +8,27 @@ cuMAP uses the COLMAP dense workspace and existing commands. CUDA PatchMatch run
 - **Stereo fusion** reuses scratch buffers per worker and skips invalid depth seeds in preloaded maps. The bounded cache still resolves maps on demand so eviction cannot invalidate a retained pointer.
 - **Texture mapping** compares projected areas before running CGAL occlusion tests. Smoothing rechecks proposed views against the same projection and occlusion criteria. This removes the table that previously took one byte per face per image.
 
-## South Building subset
+## CUDA sweep and memory optimization
+
+On the 12-image South Building subset below, the two-pass PatchMatch command took **44.94 s**. The baseline was cuMAP [6da86fe](https://github.com/muchluv525/cumap/commit/6da86fe4edaf96ab14bd7a76aa2b081702e2d65a), which already reuses repeated view samples. Both builds ran sequentially on the same RTX 4070 Ti SUPER, each with fresh output directories.
+
+| Measurement | 6da86fe | Optimized | Speedup |
+|:--|--:|--:|--:|
+| PatchMatch command, wall time | 133.38 s | 44.94 s | 2.97× |
+| Photometric pass, CUDA timers | 59.50 s | 19.87 s | 2.99× |
+| Geometric pass, CUDA timers | 69.57 s | 20.77 s | 3.35× |
+
+The [per-image CUDA times](patch-match.csv) cover initialization and the sweeps inside each PatchMatch run. The wall clock also includes application startup, workspace preparation inside the command and output files. The two pass times are parts of that total. This is one paired run at 1024 × 766 with 11 source views, radius 5, step 1, 15 draws and 5 iterations.
+
+Peak sampled dedicated GPU memory was **429.3 MiB** before and **371.3 MiB** after (13.5% lower). We sampled the Windows GPU Process Memory dedicated usage counter for each PatchMatch process (603 and 203 observations). Short allocation peaks may fall between samples. These numbers include the GPU runtime.
+
+- **Concurrent proposals.** A control warp performs the random draws and accumulates costs in their original order. Four other warps score the candidate depth and normal pairs in parallel. Tiny windows retain a single warp. Backward probability updates run independently per source view, with consecutive lanes accessing consecutive columns.
+- **Volume rotation.** A padded 32 × 32 tile gives consecutive global reads and writes. One kernel launch rotates the layers together. The sweep rotates the current selection probabilities into the previous volume, freeing the current selection buffer to receive the rotated costs. The next backward pass overwrites the old costs. This keeps the three full-size volumes in use throughout the sweeps.
+- **Random state.** The initialization kernel draws the original depths and normals in the same sequence. Only edge states survive across sweeps, including shared corners. The 1024 × 766 workspace now reserves 3,580 states per reference image, down from 784,384.
+
+All **76 files** matched by SHA-256, including the depth and normal maps, consistency graphs, single-worker fused point cloud and visibility file, and the textured mesh and atlas from a fixed mesh. Eight additional tests covered partial tiles, one-source views, both window steps, and samples on either side of the 16-draw batch boundary. Results are specific to these builds, inputs and hardware.
+
+## Earlier comparison on the South Building subset
 
 This comparison uses cuMAP [bdb8eb9](https://github.com/muchluv525/cumap/commit/bdb8eb911619294cb4553be153fc0df55fd5edaa) as the baseline. The [incremental SfM measurements](benchmarks.md) use a separate protocol. This is a small Windows test on an RTX 4070 Ti SUPER with a native Release build, CUDA 12.8, CGAL and OpenMP. It covers 12 images from [South Building](https://colmap.github.io/datasets.html), `P1180141.JPG` through `P1180152.JPG`. The sparse model contains 2,244 points and one shared `SIMPLE_RADIAL` camera. `image_undistorter --max_image_size 1024` produced a `PINHOLE` workspace at 1024 × 766. All times start after undistortion.
 

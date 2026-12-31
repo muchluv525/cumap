@@ -175,5 +175,40 @@ TEST(GpuMat, Rotate) {
   }
 }
 
+template <typename T>
+void TestPitchedRotation(const size_t width,
+                         const size_t height,
+                         const size_t depth) {
+  // Pad host rows independently of the GPU pitches. Vary all three
+  // coordinates so swapping or repeating a slice cannot pass unnoticed.
+  const size_t src_stride = width + 7;
+  const size_t dst_stride = height + 11;
+  std::vector<T> src(src_stride * height * depth, T(0));
+  std::vector<T> expected(dst_stride * width * depth, T(0));
+  for (size_t s = 0; s < depth; ++s) {
+    for (size_t y = 0; y < height; ++y) {
+      for (size_t x = 0; x < width; ++x) {
+        const T value = static_cast<T>((s * 71 + y * 13 + x) % 251 + 1);
+        src[(s * height + y) * src_stride + x] = value;
+        expected[(s * width + width - 1 - x) * dst_stride + y] = value;
+      }
+    }
+  }
+  GpuMat<T> input(width, height, depth);
+  GpuMat<T> output(height, width, depth);
+  input.CopyToDevice(src.data(), src_stride * sizeof(T));
+  input.Rotate(&output);
+  std::vector<T> actual(expected.size(), T(0));
+  output.CopyToHost(actual.data(), dst_stride * sizeof(T));
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(GpuMat, RotatePartialTilesAcrossSlices) {
+  TestPitchedRotation<float>(131, 35, 5);
+  TestPitchedRotation<uint8_t>(37, 519, 4);
+  TestPitchedRotation<float>(1, 33, 3);
+  TestPitchedRotation<uint8_t>(33, 1, 3);
+}
+
 }  // namespace mvs
 }  // namespace colmap

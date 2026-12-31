@@ -426,15 +426,13 @@ void GpuMat<T>::FlipHorizontal(GpuMat<T>* output) {
 
 template <typename T>
 void GpuMat<T>::Rotate(GpuMat<T>* output) {
-  for (size_t slice = 0; slice < depth_; ++slice) {
-    CudaRotate((T*)((char*)array_ptr_ + slice * pitch_ * GetHeight()),
-               (T*)((char*)output->GetPtr() +
-                    slice * output->pitch_ * output->GetHeight()),
-               width_,
-               height_,
-               pitch_,
-               output->pitch_);
-  }
+  CudaRotate(array_ptr_,
+             output->GetPtr(),
+             width_,
+             height_,
+             pitch_,
+             output->pitch_,
+             depth_);
   CUDA_SYNC_AND_CHECK();
 }
 

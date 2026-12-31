@@ -39,7 +39,7 @@ The fourth dataset, **Graham Hall**, completed standalone BA only. The upstream 
 
 ## Dense reconstruction
 
-On 12 undistorted South Building images, CUDA PatchMatch took **149.22 s** versus 195.59 s on the previous cuMAP build (**1.31×**). All 72 stereo files matched byte for byte. Single-thread fusion produced the same 123,797 points and visibility records. The mesh and atlas also matched when textured from a fixed input mesh. See the [dense test and its limits](docs/cumap/dense.md) and [comparison script](tools/cumap/compare_dense.py).
+CUDA PatchMatch took **44.94 s** on 12 undistorted South Building images, down from 133.38 s in cuMAP `6da86fe` (**2.97×**). The measured peak dedicated GPU memory fell by 13.5%. All 76 outputs matched byte for byte, including the 123,797-point cloud from single-thread fusion and the texture atlas from a fixed mesh. See [measurements and test conditions](docs/cumap/dense.md) and the [comparison script](tools/cumap/compare_dense.py).
 
 ## Camera models
 
