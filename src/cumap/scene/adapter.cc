@@ -39,14 +39,12 @@ cumap::Camera PackCamera(const Camera& camera,
                          bool extra) {
   cumap::Camera out;
   const bool is_erp = camera.model_id == CameraModelId::kEquirectangular;
-  if (!camera.VerifyParams() ||
-      (!is_erp && (static_cast<int>(camera.model_id) < 0 ||
-                   static_cast<int>(camera.model_id) > 4)) ||
-      camera.params.size() > out.params.size())
+  out.model = static_cast<cumap::Model>(camera.model_id);
+  const auto layout = cumap::Layout(out.model);
+  if (!layout.params || !camera.VerifyParams() ||
+      camera.params.size() != static_cast<size_t>(layout.params))
     throw std::runtime_error("Unsupported or invalid camera " +
                              camera.ModelName());
-  out.model = is_erp ? cumap::Model::Equirectangular
-                     : static_cast<cumap::Model>(camera.model_id);
   std::copy(camera.params.begin(), camera.params.end(), out.params.begin());
   if (!is_erp) {
     for (auto i : camera.FocalLengthIdxs()) out.refine[i] = focal;

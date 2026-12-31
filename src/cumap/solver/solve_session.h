@@ -16,8 +16,58 @@ enum class Model {
   SimpleRadial,
   Radial,
   OpenCV,
-  Equirectangular
+  OpenCVFisheye = 5,
+  SimpleRadialFisheye = 8,
+  RadialFisheye = 9,
+  ThinPrismFisheye = 10,
+  RadTanThinPrismFisheye = 11,
+  SimpleFisheye = 14,
+  Fisheye = 15,
+  Equirectangular = 17,
+  Count
 };
+
+struct CameraLayout {
+  int params;
+  int first_extra;
+  constexpr bool Extended() const { return params > 8; }
+};
+
+// Use the same whitelist for Studio, workspace packing and the solver.
+constexpr CameraLayout Layout(Model model) {
+  switch (model) {
+    case Model::SimplePinhole:
+    case Model::SimpleFisheye:
+      return {3, 3};
+    case Model::Pinhole:
+    case Model::Fisheye:
+      return {4, 4};
+    case Model::SimpleRadial:
+    case Model::SimpleRadialFisheye:
+      return {4, 3};
+    case Model::Radial:
+    case Model::RadialFisheye:
+      return {5, 3};
+    case Model::OpenCV:
+    case Model::OpenCVFisheye:
+      return {8, 4};
+    case Model::ThinPrismFisheye:
+      return {12, 4};
+    case Model::RadTanThinPrismFisheye:
+      return {16, 4};
+    case Model::Equirectangular:
+      return {2, 2};
+    default:
+      return {0, 0};
+  }
+}
+
+constexpr bool IsFisheye(Model m) {
+  return m == Model::OpenCVFisheye || m == Model::SimpleRadialFisheye ||
+         m == Model::RadialFisheye || m == Model::SimpleFisheye ||
+         m == Model::Fisheye || m == Model::ThinPrismFisheye ||
+         m == Model::RadTanThinPrismFisheye;
+}
 enum class Loss { Trivial, SoftL1, Cauchy, Huber };
 
 struct Pose {
@@ -29,8 +79,8 @@ struct Pose {
 
 struct Camera {
   Model model = Model::SimplePinhole;
-  std::array<double, 8> params{};
-  std::array<bool, 8> refine{};
+  std::array<double, 16> params{};
+  std::array<bool, 16> refine{};
 };
 
 struct Point {

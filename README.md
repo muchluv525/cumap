@@ -15,7 +15,7 @@
 
 **cuMAP** is a native Windows fork of [COLMAP](https://github.com/colmap/colmap) that uses [NVIDIA cuNLS](https://github.com/nvidia-isaac/cuNLS) for local and global bundle adjustment and camera pose refinement. Keep your existing COLMAP database, camera models and sparse reconstruction files. Choose the solver in Studio or select individual stages on the command line.
 
-Use **360° panoramas** directly in spherical SfM with cuNLS acceleration for bundle adjustment and pose refinement. For **fisheye images**, use the calibrated lens model with Ceres. [Choose a camera model](#camera-models).
+**cuNLS is the default solver** for new Studio projects, incremental mapping and standalone BA in cuNLS builds. It supports **seven fisheye models** and **360° panoramas** as well as perspective cameras. [Choose a camera model](#camera-models).
 
 [![cuMAP Studio displaying the South Building sparse model, reconstructed camera positions and scene controls](docs/cumap/studio/model-en.png)](docs/cumap/studio/model-en.png)
 
@@ -44,14 +44,15 @@ In Studio, choose the camera model under **Processing → Feature extraction**. 
 | Input | Camera model | Bundle adjustment and pose refinement |
 |:--|:--|:--|
 | Stitched 360° × 180° panorama, usually 2:1 | `EQUIRECTANGULAR` | cuNLS or Ceres |
-| Individual fisheye images | `OPENCV_FISHEYE`, `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE` and [other fisheye models](doc/cameras.rst) | Ceres · `--CuMap.mode off` |
+| Equidistant and radial fisheye | `SIMPLE_FISHEYE`, `FISHEYE`, `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE`, `OPENCV_FISHEYE` | cuNLS or Ceres |
+| Thin-prism fisheye | `THIN_PRISM_FISHEYE`, `RAD_TAN_THIN_PRISM_FISHEYE` | cuNLS or Ceres |
 | Perspective images | `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV` | cuNLS or Ceres |
 
 **Panoramas.** Use the full panorama without cutting it into perspective views. The [cuNLS projection](src/cumap/factors/pixel_projection.cuh) uses fixed image dimensions and wraps horizontal errors across the seam. With `pose` enabled in strict mode, the [incremental mapper](src/colmap/sfm/incremental_mapper.cc) can also try GPU PnP RANSAC. It uses CPU PnP when the GPU estimate is unavailable or fails the inlier checks.
 
-**Fisheye.** For an OpenCV fisheye calibration, pass `fx,fy,cx,cy,k1,k2,k3,k4` in that order via `--ImageReader.camera_params`. For a raw dual-fisheye frame, split and calibrate the two views or stitch the frame into a full panorama first. Strict cuNLS BA rejects fisheye models.
+**Fisheye.** For an OpenCV fisheye calibration, pass `fx,fy,cx,cy,k1,k2,k3,k4` in that order via `--ImageReader.camera_params`. For a raw dual-fisheye frame, split and calibrate the two views or stitch the frame into a full panorama first. The [CUDA projection and analytic Jacobians](src/cumap/factors/fisheye.cuh) support up to 16 calibration parameters. For other wide-angle models such as `EUCM` and `FOV`, select Ceres.
 
-Separate synthetic BA checks converged for `EQUIRECTANGULAR` with cuNLS and `OPENCV_FISHEYE` with Ceres. Each retained 5 views, 100 points and 500 observations. The three-scene speedups above cover perspective photos only.
+All seven fisheye models passed [synthetic BA comparisons against Ceres and single-image pose tests](src/cumap/scene/adapter_test.cc), plus [finite-difference Jacobian checks](src/cumap/solver/tests/solve_session_test.cu). The three-scene speedups above cover perspective photos only.
 
 ## Quick start
 
@@ -102,11 +103,11 @@ The sparse models appear under `$out\sparse`. Inspect `mapper.json` to check whi
 
 | Mode | Behavior |
 |:--|:--|
-| `off` | Default. Keeps the standard COLMAP solver path. |
-| `strict` | Requires acceleration for the selected stages and reports unsupported cases. |
+| `off` | Selects the standard COLMAP solver path. Use this for Ceres. |
+| `strict` | Default for `mapper` and `bundle_adjuster` in cuNLS builds. Requires acceleration for the selected stages and reports unsupported cases. |
 | `auto` | Currently keeps the standard path until device and problem-size thresholds are validated. |
 
-For standalone `bundle_adjuster`, select `--CuMap.mode strict --CuMap.stages ba_global`. Check the [camera model and solver notes](docs/cumap/solver.md) before enabling strict mode. The performance results cover incremental SfM only.
+With cuNLS enabled, `mapper` selects `ba_local,ba_global,pose` and `bundle_adjuster` selects `ba_global`. You can omit the two solver flags in the example. Explicit solver settings and position priors take precedence. Other commands keep their own defaults. Check the [camera model and solver notes](docs/cumap/solver.md) before enabling strict mode. The performance results cover incremental SfM only.
 
 ## Development
 

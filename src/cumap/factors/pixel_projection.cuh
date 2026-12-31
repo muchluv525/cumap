@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cmath>
 
+#include "cumap/factors/fisheye.cuh"
 #include "cumap/solver/solve_session.h"
 #include <cuda_runtime.h>
 
@@ -15,6 +16,13 @@ namespace cumap::pixel {
 constexpr int kRetained = 9;
 constexpr int kPose = 13;   // R|t (row-major), then active mask.
 constexpr int kCamera = 9;  // Up to 8 native parameters, then active mask.
+
+template <Model M>
+constexpr bool kExtended = Layout(M).Extended();
+
+template <Model M, bool Rig>
+constexpr int kStride = 21 + (Rig ? kRetained : 0) +
+                        (kExtended<M> ? kRetained : 0);
 
 __host__ __device__ inline void Rotate(const float* t,
                                        const float* p,
@@ -84,7 +92,7 @@ __host__ __device__ inline void Chain(const float* t,
 }
 
 // Two rows, each ordered [rig_from_world, intrinsics, landmark,
-// optional cam_from_rig]. No normalization of the pixel residual or its loss.
+// optional cam_from_rig, optional second intrinsics block].
 template <Model M, bool Rig>
 __host__ __device__ inline void Evaluate(const float* t,
                                          const float* k,
@@ -93,8 +101,9 @@ __host__ __device__ inline void Evaluate(const float* t,
                                          float ox,
                                          float oy,
                                          float* r,
-                                         float* j) {
-  constexpr int stride = Rig ? 30 : 21;
+                                         float* j,
+                                         const float* extra = nullptr) {
+  constexpr int stride = kStride<M, Rig>;
   constexpr bool two_f = M == Model::Pinhole || M == Model::OpenCV;
   constexpr int cx = two_f ? 2 : 1;
   constexpr bool radial =
@@ -162,6 +171,41 @@ __host__ __device__ inline void Evaluate(const float* t,
   // reprojection functor zeroes both rows if the projection fails.
   if (cam[2] < static_cast<float>(DBL_EPSILON)) {
     if (r) r[0] = r[1] = 0;
+    return;
+  }
+  constexpr bool fisheye = IsFisheye(M);
+  if constexpr (fisheye) {
+    [[maybe_unused]] float params[16];
+    const float* intrinsics = k;
+    if constexpr (kExtended<M>) {
+      for (int i = 0; i < 8; ++i) {
+        params[i] = k[i];
+        params[i + 8] = extra[i];
+      }
+      intrinsics = params;
+    }
+    float grad[6], jk[32] = {};
+    ProjectFisheye<M>(cam, intrinsics, ox, oy, r, j ? grad : nullptr, jk);
+    if (!j) return;
+    for (int row = 0; row < 2; ++row) {
+      float* jr = j + row * stride;
+      const float* g = grad + row * 3;
+      if constexpr (Rig) {
+        float back[3];
+        Chain(e, er, g, jr + 21, back);
+        Chain(t, rp, back, jr, jr + 18);
+      } else {
+        Chain(t, rp, g, jr, jr + 18);
+      }
+      for (int i = 0; i < 8; ++i) {
+        if (static_cast<int>(k[8]) & (1 << i))
+          jr[kRetained + i] = jk[16 * row + i];
+        if constexpr (kExtended<M>) {
+          if (static_cast<int>(extra[8]) & (1 << i))
+            jr[stride - kRetained + i] = jk[16 * row + 8 + i];
+        }
+      }
+    }
     return;
   }
   const float u = cam[0] / cam[2], v = cam[1] / cam[2];

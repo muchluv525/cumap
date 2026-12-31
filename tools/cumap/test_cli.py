@@ -282,7 +282,7 @@ def run_checks(exe, root, gpu):
         synthetic(folder / "bad", 42)
         model = folder / "bad" / "sparse"
         (model / "cameras.txt").write_text(
-            "31 OPENCV_FISHEYE 1280 960 810 795 640 480 0 0 0 0\n",
+            "31 FULL_OPENCV 1280 960 810 795 640 480 0 0 0 0 0 0 0 0\n",
             encoding="ascii",
         )
         ba(
@@ -291,7 +291,7 @@ def run_checks(exe, root, gpu):
             "--CuMap.stages",
             "ba_global",
             model=model,
-            solver_error="OPENCV_FISHEYE",
+            solver_error="FULL_OPENCV",
         )
 
     for cmd in (
@@ -304,7 +304,17 @@ def run_checks(exe, root, gpu):
     ):
         check("help_" + cmd, help_check, cmd)
 
-    check("default", lambda: ba(mode="off"))
+    check(
+        "default",
+        lambda: ba(
+            mode="strict" if gpu else "off",
+            expected="CUNLS" if gpu else "CERES",
+        ),
+    )
+    check(
+        "explicit_ceres",
+        lambda: ba("--BundleAdjustment.backend", "CERES", mode="off"),
+    )
     check("auto", lambda: ba("--CuMap.mode", "auto", mode="auto"))
     check("explicit_off", lambda: ba("--CuMap.mode", "off", mode="off"))
     check(

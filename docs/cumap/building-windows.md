@@ -75,7 +75,7 @@ cmake --build $cli --parallel 6
 ctest --test-dir $cli -R cumap --output-on-failure
 ```
 
-The helper builds the command dispatcher and its `colmap.exe` alias first. The additional build includes test targets. Use `--CuMap.mode strict --CuMap.stages ba_local,ba_global,pose` for explicit cuNLS selection in the incremental mapper. The default mode is `off`. For a split toolkit, set `CUMAP_CUDA_EXT` to the separate directory containing `include`, `lib\x64\curand.lib` and `bin` and add its DLLs to the runtime path.
+The helper builds the command dispatcher and its `colmap.exe` alias first. The additional build includes test targets. Use `--CuMap.mode strict --CuMap.stages ba_local,ba_global,pose` for explicit cuNLS selection in the incremental mapper. In cuNLS builds, this is also the default for `mapper`, while `bundle_adjuster` defaults to `ba_global`. Use `--CuMap.mode off` for Ceres. Builds without cuNLS retain the COLMAP defaults. For a split toolkit, set `CUMAP_CUDA_EXT` to the separate directory containing `include`, `lib\x64\curand.lib` and `bin` and add its DLLs to the runtime path.
 
 ## 4. Build and package Studio
 

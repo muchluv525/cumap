@@ -15,18 +15,31 @@
 | 2 | SIMPLE_RADIAL | `f cx cy k1` |
 | 3 | RADIAL | `f cx cy k1 k2` |
 | 4 | OPENCV | `fx fy cx cy k1 k2 p1 p2` |
-| 5–9 | OPENCV_FISHEYE、FULL_OPENCV、FOV、SIMPLE_RADIAL_FISHEYE、RADIAL_FISHEYE | 未覆盖 |
-| 10–14 | THIN_PRISM_FISHEYE、RAD_TAN_THIN_PRISM_FISHEYE、SIMPLE_DIVISION、DIVISION、SIMPLE_FISHEYE | 未覆盖 |
-| 15–16, 18 | FISHEYE、EUCM、SKEWED_PINHOLE | 未覆盖 |
+| 5 | OPENCV_FISHEYE | `fx fy cx cy k1 k2 k3 k4` |
+| 8 | SIMPLE_RADIAL_FISHEYE | `f cx cy k1` |
+| 9 | RADIAL_FISHEYE | `f cx cy k1 k2` |
+| 10 | THIN_PRISM_FISHEYE | `fx fy cx cy k1 k2 p1 p2 k3 k4 sx1 sy1` |
+| 11 | RAD_TAN_THIN_PRISM_FISHEYE | `fx fy cx cy k0 k1 k2 k3 k4 k5 p0 p1 s0 s1 s2 s3` |
+| 14 | SIMPLE_FISHEYE | `f cx cy` |
+| 15 | FISHEYE | `fx fy cx cy` |
+| 6, 7, 12, 13, 16, 18 | FULL_OPENCV、FOV、SIMPLE_DIVISION、DIVISION、EUCM、SKEWED_PINHOLE | 请选 Ceres |
 | 17 | EQUIRECTANGULAR | `w h`（固定宽高，水平接缝包裹，支持 BA 与 GPU PnP RANSAC） |
 
 严格模式遇到未覆盖的相机、位置先验、需要相机参数边界的 BA 或 Geman–McClure 损失会报错。单图精化沿用上游内点掩码并固定三维点和主点，使用 Cauchy 损失，可优化焦距与畸变。请求位姿协方差或位置先验时需使用 Ceres。
 
 BA 支持普通平方损失、Soft L1、Cauchy 和 Huber。像素损失乘以 `loss_function_weight`。每个可变畸变参数另加一行残差 `extra_params_weight × 参数值`，独立计算平方损失。COLMAP 默认权重为 5，设为 0 可关闭先验。
 
+## 鱼眼投影与验证
+
+[鱼眼投影](../../src/cumap/factors/fisheye.cuh)用 `atan2(hypot(X,Y), Z)` 计算入射角，在光轴上使用解析极限。两种薄棱镜模型的切向畸变顺序不同，分别按上游模型求导。每个相机参数块存储 8 个参数和 1 个掩码，12、16 参数的相机使用两个共享块。高阶参数也参与求导、先验、冻结和写回。
+
+在 RTX 4070 Ti SUPER 上，7 种模型分别通过了[平差与单图精化测试](../../src/cumap/scene/adapter_test.cc)。每组平差用 COLMAP 双精度投影生成 4 个视图、121 个三维点和 484 条观测，与 Ceres 对照。[求解器测试](../../src/cumap/solver/tests/solve_session_test.cu)覆盖雅可比中心差分、光轴、接近零的正深度、无效深度、冻结参数、混合相机和缓存复用。上述测试验证了求解路径和数值行为，尚无真实鱼眼序列的端到端加速比。独立的 [GPU 几何打分](geometry.md) 有自己的模型范围。
+
+另做了一组增量建图检查。取 South Building 的 12 张透视照片，沿用匹配关系，把数据库中的特征点按原内参还原成视线，再分别投影到 7 种鱼眼模型。对每个数据库副本运行 `mapper`，不传求解器参数。7 组均注册 12/12 张，局部 BA、全局 BA 和位姿精化合计 296 次调用均使用 cuNLS，失败和回退均为零。这组测试从特征和匹配开始，不覆盖真实鱼眼镜头的采集、标定或特征提取。
+
 ## 固定参数与求解路径
 
-- [SolveSession](../../src/cumap/solver/solve_session.cu) 使用单精度 LM。旋转左乘 `Exp(δω)`，平移逐轴相加。旋转整体、三个平移分量和八个内参槽分别由掩码控制。禁用列在雅可比和更新中均为零，整个块固定时也登记为 cuNLS 常量。参考传感器不另建外参。某个相机组缺少参考传感器观测时，其余传感器的外参固定。
+- [SolveSession](../../src/cumap/solver/solve_session.cu) 使用单精度 LM。旋转左乘 `Exp(δω)`，平移逐轴相加。旋转整体、三个平移分量和每个内参块中的八个参数槽分别由掩码控制。禁用列在雅可比和更新中均为零，整个块固定时也登记为 cuNLS 常量。参考传感器不另建外参。某个相机组缺少参考传感器观测时，其余传感器的外参固定。
 - 底层支持固定单个平移分量作为尺度约束。当前 COLMAP 接口传入固定位姿、固定旋转、固定点及内参组。没有显式锚定时保留原问题的自由度，不自动固定首帧或逐连通分量选锚。单目场景的平移、旋转与尺度可能不唯一。比较两次重建时需要对齐共同注册的相机。
 - 三维点和保留块同时可变时，用 Schur 消去三维点，再做块稀疏 Cholesky 分解。保留块统一用 9 维切向量，空列补零。仅位姿等问题直接用块稀疏 Cholesky。`--CuMap.iterative 1` 改用完整稀疏正规方程上的块预条件共轭梯度法。报告中会显示 `BlockSparsePCG`。
 - 同一重建对象串行复用 BA 会话。观测索引、固定掩码、先验或求解选项改变时重建求解图。缓冲区按容量增长，只上传发生变化的连续范围。单图精化每次新建会话。`--CuMap.cache 0` 关闭跨次复用。上传字节数与分配次数仅统计适配层管理的缓冲区。

@@ -17,12 +17,12 @@ void Check(bool value, const char* what) {
 
 template <Model M>
 void CheckDerivatives() {
-  // All 30 columns for R_rig, t_rig, camera, landmark, R_cam, t_cam,
-  // including the padded, masked and auxiliary rig columns.
+  // Also check the second camera block on thin-prism models.
+  constexpr int stride = pixel::kStride<M, true>;
   float t[] = {0.8f, 0, 0.6f, -1, 0, 1, 0, 0.1f, -0.6f, 0, 0.8f, 2, 13};
   float e[] = {1, 0, 0, 0.2f, 0, 0.8f, -0.6f, 0, 0, 0.6f, 0.8f, 1, 15};
   float x[] = {-1.1f, 0.7f, 5.3f};
-  constexpr bool two = M == Model::Pinhole || M == Model::OpenCV;
+  constexpr bool two = Layout(M).first_extra == 4;
   constexpr bool is_erp = M == Model::Equirectangular;
   float k[] = {is_erp ? 2048.f : 900.f,
                is_erp ? 1024.f : (two ? 800.f : 600.f),
@@ -33,28 +33,37 @@ void CheckDerivatives() {
                is_erp ? 0.f : -0.0003f,
                is_erp ? 0.f : 0.001f,
                is_erp ? 0.f : 255.f};
-  float jac[60], r[2];
-  pixel::Evaluate<M, true>(t, k, x, e, 720, 512, r, jac);
+  float extra[] = {0.003f, -0.001f, 0.001f, -0.002f,
+                   0.0004f, -0.0005f, 0.0001f, -0.0002f, 255.f};
+  float jac[2 * stride], r[2];
+  pixel::Evaluate<M, true>(t, k, x, e, 720, 512, r, jac, extra);
   float max_ratio = 0;
-  for (int col = 0; col < 30; ++col) {
+  for (int col = 0; col < stride; ++col) {
     const float h =
         (!is_erp && col >= 9 && col < (two ? 13 : 12)) ? 0.25f : 0.002f;
     float tmp[2][2];
     for (int side = 0; side < 2; ++side) {
-      float d[30] = {}, tt[13], ee[13], kk[9], xx[3];
+      float d[stride] = {}, tt[13], ee[13], kk[9], xx[3], ext[9] = {};
       d[col] = side ? h : -h;
       pixel::PosePlus(t, d, tt);
       pixel::CameraPlus(k, d + 9, kk);
       pixel::PosePlus(e, d + 21, ee);
+      if constexpr (pixel::kExtended<M>) pixel::CameraPlus(extra, d + 30, ext);
       for (int i = 0; i < 3; ++i) xx[i] = x[i] + d[18 + i];
-      pixel::Evaluate<M, true>(tt, kk, xx, ee, 720, 512, tmp[side], nullptr);
+      pixel::Evaluate<M, true>(
+          tt, kk, xx, ee, 720, 512, tmp[side], nullptr, ext);
     }
     for (int row = 0; row < 2; ++row) {
       const float fd = (tmp[1][row] - tmp[0][row]) / (2 * h);
-      const float err = std::abs(fd - jac[30 * row + col]);
+      const float err = std::abs(fd - jac[stride * row + col]);
       const float tolerance = 0.05f + std::abs(fd) * 0.0003f;
       max_ratio = std::max(max_ratio, err / tolerance);
-      Check(err <= tolerance, "Tangent derivative mismatch");
+      if (!(err <= tolerance)) {
+        std::cerr << "model=" << int(M) << " row=" << row << " col=" << col
+                  << " expected=" << fd << " analytic=" << jac[stride * row + col]
+                  << "\n";
+        throw std::runtime_error("Tangent derivative mismatch");
+      }
     }
   }
   if constexpr (is_erp) {
@@ -71,9 +80,30 @@ void CheckDerivatives() {
     Check(std::abs(r[0]) < 10.f, "ERP horizontal seam wrap failed");
   } else {
     x[2] = -100;
-    pixel::Evaluate<M, true>(t, k, x, e, 720, 0, r, jac);
+    pixel::Evaluate<M, true>(t, k, x, e, 720, 0, r, jac, extra);
     Check(r[0] == 0 && r[1] == 0, "Invalid depth has nonzero residual");
     for (float z : jac) Check(z == 0, "Invalid depth has nonzero derivative");
+  }
+  if constexpr (IsFisheye(M)) {
+    constexpr int cols = pixel::kStride<M, false>;
+    float identity[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 15};
+    float axis[] = {0, 0, 2};
+    pixel::Evaluate<M, false>(
+        identity, k, axis, nullptr, k[two ? 2 : 1], k[two ? 3 : 2], r, jac, extra);
+    Check(r[0] == 0 && r[1] == 0, "Fisheye optical axis moved");
+    Check(jac[18] == k[0] / 2 && jac[cols + 19] == k[two ? 1 : 0] / 2,
+          "Wrong fisheye derivative on axis");
+    for (float depth : {2.0f, 1e-8f}) {
+      float p[] = {1e-4f, -1e-4f, depth};
+      k[8] = extra[8] = 0;
+      pixel::Evaluate<M, false>(identity, k, p, nullptr, 0, 0, r, jac, extra);
+      for (int i = 0; i < 2 * cols; ++i) {
+        Check(std::isfinite(jac[i]), "Non-finite fisheye derivative");
+        const int col = i % cols;
+        if ((col >= 9 && col < 18) || col >= 21)
+          Check(jac[i] == 0, "Frozen fisheye calibration changed");
+      }
+    }
   }
   std::cout << "model=" << int(M)
             << " derivative max error/tolerance=" << max_ratio << "\n";
@@ -160,6 +190,47 @@ SolveResult Run(SolveSession& session, Scene& scene, const SolveOptions& opt) {
   Check(result.final_cost <= 0.001 * result.initial_cost,
         "Poor cost reduction");
   return result;
+}
+
+void CheckMixedFisheyeBlocks() {
+  Scene scene;
+  Pose fixed;
+  fixed.refine_rotation = false;
+  fixed.refine_translation.fill(false);
+  scene.poses = {fixed, fixed};
+  Camera prism, pinhole;
+  prism.model = Model::RadTanThinPrismFisheye;
+  prism.params = {420, 450, 600, 500};
+  prism.refine[15] = true;
+  pinhole.model = Model::Pinhole;
+  pinhole.params = {720, 730, 640, 480};
+  pinhole.refine[0] = true;
+  scene.cameras = {prism, pinhole};
+  for (int i = 0; i < 64; ++i) {
+    const double x = (i % 8 - 3.5) / 4.0;
+    const double y = (i / 8 - 3.5) / 4.0;
+    const double scale = std::atan(std::hypot(x, y)) / std::hypot(x, y);
+    scene.points.push_back({{x, y, 1}, true});
+    // Identity auxiliary sensor exercises all five slots of this factor.
+    scene.observations.push_back(
+        {0, 0, i, 600 + 420 * x * scale, 500 + 450 * y * scale, 1});
+    scene.observations.push_back({0, 1, i, 640 + 720 * x, 480 + 730 * y});
+  }
+  SolveSession session;
+  for (int pass = 0; pass < 3; ++pass) {
+    if (pass < 2) scene.cameras[0].params[15] = pass ? -0.02 : 0.01;
+    scene.cameras[0].refine[15] = pass < 2;
+    const auto frozen = scene.cameras[0].params;
+    scene.cameras[1].params[0] = 725;
+    const auto result = Run(session, scene, {});
+    Check(result.reused == (pass == 1), "Tail mask cache invalidation failed");
+    Check(std::abs(scene.cameras[0].params[15]) < 1e-5,
+          "Second intrinsics block not updated");
+    Check(std::equal(frozen.begin(), frozen.begin() + (pass < 2 ? 15 : 16),
+                     scene.cameras[0].params.begin()), "Fixed intrinsics changed");
+    Check(std::abs(scene.cameras[1].params[0] - 720) < 1e-3,
+          "Incorrect camera offset after thin prism");
+  }
 }
 
 void CheckZeroStepWriteback() {
@@ -305,8 +376,16 @@ int main() {
     CheckDerivatives<Model::SimpleRadial>();
     CheckDerivatives<Model::Radial>();
     CheckDerivatives<Model::OpenCV>();
+    CheckDerivatives<Model::OpenCVFisheye>();
+    CheckDerivatives<Model::SimpleRadialFisheye>();
+    CheckDerivatives<Model::RadialFisheye>();
+    CheckDerivatives<Model::ThinPrismFisheye>();
+    CheckDerivatives<Model::RadTanThinPrismFisheye>();
+    CheckDerivatives<Model::SimpleFisheye>();
+    CheckDerivatives<Model::Fisheye>();
     CheckDerivatives<Model::Equirectangular>();
     CheckZeroStepWriteback();
+    CheckMixedFisheyeBlocks();
     ExerciseSolver();
     CheckEquirectangularSolve();
     std::cout << "PASS\n";

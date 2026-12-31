@@ -10,6 +10,7 @@
 #include "colmap/ui/studio_backend.h"
 #include "colmap/ui/studio_language.h"
 #include "colmap/util/controller_thread.h"
+#include "cumap/solver/solve_session.h"
 
 namespace colmap {
 namespace {
@@ -26,9 +27,7 @@ QString CuNLSInputError(const BundleAdjustmentOptions& ba,
   }
   for (const auto id : model.RegImageIds()) {
     const auto& camera = model.Camera(model.Image(id).CameraId());
-    if (camera.model_id != CameraModelId::kEquirectangular &&
-        (camera.model_id < CameraModelId::kSimplePinhole ||
-         camera.model_id > CameraModelId::kOpenCV)) {
+    if (!cumap::Layout(static_cast<cumap::Model>(camera.model_id)).params) {
       return (StudioChinese()
                   ? QStringLiteral("cuNLS 暂不支持 %1 相机。请切换到 Ceres。")
                   : QStringLiteral("cuNLS does not support %1 cameras. "

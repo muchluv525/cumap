@@ -28,6 +28,51 @@
 namespace colmap {
 namespace {
 
+// Enable only the solver stages of the requested command. Do this after
+// parsing (including project files) but before device resolution and runtime
+// configuration. Other commands still use the standard OptionManager.
+class SolverOptions final : public OptionManager {
+ public:
+  enum class Job { Mapper, BundleAdjustment };
+  explicit SolverOptions(Job job) : job_(job) {}
+
+ private:
+  void PostParse() override {
+#ifdef CUNLS_ENABLED
+    const auto supplied = [this](const char* key) {
+      return GetOptionSource(key) != OptionSource::DEFAULT;
+    };
+    const bool ba = job_ == Job::BundleAdjustment;
+    const bool custom_solver =
+        ba ? supplied("BundleAdjustment.backend") ||
+                 bundle_adjustment->pose_prior.use_position
+           : supplied("Mapper.ba_local_backend") ||
+                 supplied("Mapper.ba_global_backend") ||
+                 mapper->use_prior_position;
+    if (!supplied("CuMap.mode") && !custom_solver) {
+      cumap_options->mode = "strict";
+      if (!supplied("CuMap.stages")) {
+        cumap_options->stages = ba ? "ba_global" : "ba_local,ba_global,pose";
+      }
+    }
+#endif
+    OptionManager::PostParse();
+  }
+
+  void PrintHelp() const override {
+#ifdef CUNLS_ENABLED
+    LOG(INFO) << "Default solver: cuNLS (strict, "
+              << (job_ == Job::BundleAdjustment ? "ba_global"
+                                                : "ba_local,ba_global,pose")
+              << "). Explicit solver options and position priors take "
+                 "precedence. Use --CuMap.mode off for Ceres.";
+#endif
+    OptionManager::PrintHelp();
+  }
+
+  Job job_;
+};
+
 std::pair<std::vector<image_t>, std::vector<Eigen::Vector3d>>
 ExtractExistingImages(const Reconstruction& reconstruction) {
   std::vector<image_t> fixed_image_ids = reconstruction.RegImageIds();
@@ -121,7 +166,14 @@ int RunAutomaticReconstructor(int argc, char** argv) {
   options.AddDefaultOption("random_seed", &reconstruction_options.random_seed);
   options.AddDefaultOption("use_gpu", &reconstruction_options.use_gpu);
   options.AddDefaultOption("gpu_index", &reconstruction_options.gpu_index);
-  options.AddDefaultOption("Mapper.ba_backend", &ba_backend, "{ceres, caspar, cunls}");
+  options.AddDefaultOption("Mapper.ba_backend",
+                           &ba_backend,
+#ifdef CUNLS_ENABLED
+                           "{ceres, caspar, cunls}. GPU incremental mapping "
+                           "defaults to cuNLS unless CuMap.mode is set.");
+#else
+                           "{ceres, caspar, cunls}");
+#endif
   if (!options.Parse(argc, argv)) {
     return EXIT_FAILURE;
   }
@@ -168,6 +220,19 @@ int RunAutomaticReconstructor(int argc, char** argv) {
   StringToUpper(&ba_backend);
   reconstruction_options.ba_backend =
       BundleAdjustmentBackendFromString(ba_backend);
+#ifdef CUNLS_ENABLED
+  // The automatic pipeline may skip sparse mapping entirely when resuming.
+  // Choose the BA backend directly instead of requiring a strict-stage hit.
+  if (reconstruction_options.use_gpu && reconstruction_options.sparse &&
+      reconstruction_options.mapper ==
+          AutomaticReconstructionController::Mapper::INCREMENTAL &&
+      options.GetOptionSource("Mapper.ba_backend") ==
+          OptionManager::OptionSource::DEFAULT &&
+      options.GetOptionSource("CuMap.mode") ==
+          OptionManager::OptionSource::DEFAULT) {
+    reconstruction_options.ba_backend = BundleAdjustmentBackend::CUNLS;
+  }
+#endif
 
   auto reconstruction_manager = std::make_shared<ReconstructionManager>();
 
@@ -195,7 +260,7 @@ int RunBundleAdjuster(int argc, char** argv) {
   std::filesystem::path input_path;
   std::filesystem::path output_path;
 
-  OptionManager options;
+  SolverOptions options(SolverOptions::Job::BundleAdjustment);
   options.AddDefaultOption("database_path", options.database_path.get());
   options.AddRequiredOption("input_path", &input_path);
   options.AddRequiredOption("output_path", &output_path);
@@ -368,7 +433,7 @@ int RunMapper(int argc, char** argv) {
   std::filesystem::path input_path;
   std::filesystem::path output_path;
 
-  OptionManager options;
+  SolverOptions options(SolverOptions::Job::Mapper);
   options.AddDatabaseOptions();
   options.AddImageOptions();
   options.AddDefaultOption("input_path", &input_path);

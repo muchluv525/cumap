@@ -4,14 +4,26 @@
 #include "colmap/estimators/bundle_adjustment_ceres.h"
 #include "colmap/scene/synthetic.h"
 
+#include <cmath>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include <gtest/gtest.h>
 
 namespace colmap {
 namespace {
+
+void DisableCuMap() {
+  cumap::Options runtime;
+  runtime.mode = "off";
+  cumap::Configure(runtime);
+}
+
 class CuMapAdapter : public testing::Test {
  protected:
   void SetUp() override {
-    cumap::Configure({});
+    DisableCuMap();
     SyntheticDatasetOptions data;
     data.num_rigs = 1;
     data.num_frames_per_rig = 5;
@@ -121,6 +133,165 @@ TEST(CuMapRuntime, InvalidOrUncoveredStages) {
   EXPECT_NE(cumap::Finish(0), 0);
   cumap::Configure({});
 }
+
+class CuMapFisheye : public testing::TestWithParam<CameraModelId> {
+ protected:
+  void SetUp() override {
+    DisableCuMap();
+    camera = Camera::CreateFromModelId(1, GetParam(), 460, 1600, 1600);
+    if (camera.FocalLengthIdxs().size() == 2) camera.params[1] = 475;
+    for (const auto i : camera.ExtraParamsIdxs()) {
+      camera.params[i] = (i % 2 == 0 ? 0.003 : -0.002) / (i - 2);
+    }
+
+    // Include the optical axis and a wide range of polar angles. Separate
+    // radii help distinguish high-order distortion from focal-length changes.
+    points.emplace_back(0.0, 0.0, 4.0);
+    for (int i = 0; i < 120; ++i) {
+      const double angle = i * 2.399963229728653;
+      const double depth = 3.0 + (i % 7) * 0.3;
+      const double radius = depth * std::tan(0.01 * (i + 1));
+      points.emplace_back(
+          radius * std::cos(angle), radius * std::sin(angle), depth);
+    }
+  }
+
+  void TearDown() override { cumap::Configure({}); }
+
+  Camera camera;
+  std::vector<Eigen::Vector3d> points;
+};
+
+TEST_P(CuMapFisheye, SharedIntrinsicsMatchCeres) {
+  Reconstruction rec;
+  rec.AddCameraWithTrivialRig(camera);
+  BundleAdjustmentConfig config;
+  constexpr image_t kViews = 4;
+  for (image_t id = 1; id <= kViews; ++id) {
+    const Rigid3d pose(Eigen::Quaterniond::Identity(),
+                       Eigen::Vector3d(-0.33 * (id - 1), 0, 0));
+    std::vector<Eigen::Vector2d> observations;
+    for (const auto& xyz : points) {
+      // Generate observations with COLMAP's double-precision model, never
+      // with the cuNLS factor under test.
+      const auto xy = camera.ImgFromCam(pose * xyz);
+      ASSERT_TRUE(xy.has_value());
+      observations.push_back(*xy);
+    }
+    Image image;
+    image.SetImageId(id);
+    image.SetCameraId(camera.camera_id);
+    image.SetName(std::to_string(id) + ".png");
+    image.SetPoints2D(observations);
+    rec.AddImageWithTrivialFrame(std::move(image), pose);
+    config.AddImage(id);
+    if (id <= 2) {
+      config.SetConstantRigFromWorldPose(id);
+    } else {
+      rec.Frame(id).RigFromWorld().translation() +=
+          Eigen::Vector3d(0.01, -0.02, 0.015);
+    }
+  }
+  for (point2D_t i = 0; i < points.size(); ++i) {
+    Track track;
+    for (image_t id = 1; id <= kViews; ++id) track.AddElement(id, i);
+    const bool fixed = i % 3 != 1;
+    Eigen::Vector3d xyz = points[i];
+    if (!fixed) xyz += Eigen::Vector3d(-0.012, 0.009, 0.025);
+    const auto point_id = rec.AddPoint3D(xyz, std::move(track));
+    if (fixed) config.AddConstantPoint(point_id);
+  }
+  auto& params = rec.Camera(camera.camera_id).params;
+  params[0] += 4.0;
+  // For both thin-prism models the last parameter lives beyond slot eight.
+  if (!camera.ExtraParamsIdxs().empty()) params.back() += 0.004;
+  rec.UpdatePoint3DErrors();
+  const double before = rec.ComputeMeanReprojectionError();
+  ASSERT_GT(before, 0.5);
+
+  BundleAdjustmentOptions options;
+  options.print_summary = false;
+  options.refine_focal_length = true;
+  options.refine_principal_point = false;
+  options.refine_extra_params = true;
+  options.camera_prior.extra_params_weight = 0.5;
+  options.backend = BundleAdjustmentBackend::CERES;
+  Reconstruction baseline(rec);
+  const auto cpu = CreateDefaultBundleAdjuster(options, config, baseline);
+  const auto expected = cpu->Solve();
+  ASSERT_TRUE(expected->IsSolutionUsable());
+  ASSERT_FALSE(baseline.CuMapSession());
+  baseline.UpdatePoint3DErrors();
+
+  cumap::Options runtime;
+  runtime.mode = "strict";
+  runtime.stages = "ba_global";
+  cumap::Configure(runtime);
+  options.backend = BundleAdjustmentBackend::CUNLS;
+  const auto gpu = CreateDefaultBundleAdjuster(options, config, rec);
+  const auto actual = gpu->Solve();
+  ASSERT_TRUE(actual->IsSolutionUsable());
+  ASSERT_EQ(cumap::Finish(0), 0);
+  ASSERT_TRUE(rec.CuMapSession());
+  EXPECT_EQ(actual->num_reprojection_observations, kViews * points.size());
+  EXPECT_EQ(actual->num_residuals, expected->num_residuals);
+  rec.UpdatePoint3DErrors();
+  EXPECT_LT(rec.ComputeMeanReprojectionError(), before * 0.02);
+  EXPECT_NEAR(rec.ComputeMeanReprojectionError(),
+              baseline.ComputeMeanReprojectionError(),
+              0.02);
+  for (const auto i : camera.PrincipalPointIdxs()) {
+    EXPECT_EQ(params[i], camera.params[i]);
+  }
+  if (params.size() > 8) {
+    EXPECT_NEAR(params.back(), camera.params.back(), 0.0002);
+  }
+}
+
+TEST_P(CuMapFisheye, PoseRefinementPreservesCalibrationAndInlierMask) {
+  const auto original = camera.params;
+  std::vector<char> inliers(points.size(), 1);
+  std::vector<Eigen::Vector2d> observations;
+  for (const auto& point : points) {
+    const auto xy = camera.ImgFromCam(point);
+    ASSERT_TRUE(xy.has_value());
+    observations.push_back(*xy);
+  }
+  for (size_t i = 1; i < observations.size(); i += 4) {
+    observations[i] += Eigen::Vector2d(8.0, -6.0);
+    inliers[i] = 0;
+  }
+  Rigid3d pose(Eigen::Quaterniond(Eigen::AngleAxisd(
+                   0.01, Eigen::Vector3d::UnitY())),
+               Eigen::Vector3d(0.01, -0.02, 0.015));
+  cumap::Options runtime;
+  runtime.mode = "strict";
+  runtime.stages = "pose";
+  cumap::Configure(runtime);
+  AbsolutePoseRefinementOptions options;
+  options.loss_function_scale = 5.0;
+  ASSERT_TRUE(RefineAbsolutePose(
+      options, inliers, observations, points, &pose, &camera));
+  ASSERT_EQ(cumap::Finish(0), 0);
+  EXPECT_EQ(camera.params, original);
+  EXPECT_LT(pose.translation().norm(), 0.0005);
+  EXPECT_LT(pose.rotation().angularDistance(Eigen::Quaterniond::Identity()),
+            0.0001);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CameraModels,
+    CuMapFisheye,
+    testing::Values(CameraModelId::kOpenCVFisheye,
+                    CameraModelId::kSimpleRadialFisheye,
+                    CameraModelId::kRadialFisheye,
+                    CameraModelId::kThinPrismFisheye,
+                    CameraModelId::kRadTanThinPrismFisheye,
+                    CameraModelId::kSimpleFisheye,
+                    CameraModelId::kFisheye),
+    [](const testing::TestParamInfo<CameraModelId>& info) {
+      return CameraModelIdToName(info.param);
+    });
 
 TEST(CuMapEquirectangular, BundleAdjustmentAcrossSeam) {
   cumap::Configure({});

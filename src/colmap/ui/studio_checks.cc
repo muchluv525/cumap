@@ -55,6 +55,8 @@ int main(int argc, char** argv) {
     auto* gl =
         dynamic_cast<colmap::ModelViewerWidget*>(w.findChild<QOpenGLWidget*>());
     Check(lang && selector && welcome && gl, "window controls");
+    Check(selector->currentIndex() == (colmap::StudioBackendAvailable() ? 1 : 0),
+          "default solver matches cuNLS availability");
     Check(gl->isValid(), "OpenGL context");
     Check(w.menuBar()->actions().size() == 6, "six original menus");
     Check(w.findChildren<QToolBar*>(QString(), Qt::FindDirectChildrenOnly)
@@ -110,7 +112,7 @@ int main(int argc, char** argv) {
           "preference persistence");
     if (colmap::StudioBackendAvailable()) {
       Check(selector->count() == 2, "two solver choices");
-      for (int idx : {1, 0}) {
+      for (int idx : {0, 1}) {
         selector->setCurrentIndex(idx);
         QMetaObject::invokeMethod(
             selector, "activated", Qt::DirectConnection, Q_ARG(int, idx));

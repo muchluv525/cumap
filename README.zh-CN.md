@@ -15,7 +15,7 @@
 
 **cuMAP** 在 [COLMAP](https://github.com/colmap/colmap) 的增量重建流程中接入 [NVIDIA cuNLS](https://github.com/nvidia-isaac/cuNLS)，用 GPU 加速局部和全局光束法平差（BA）以及相机位姿精化。已有的 COLMAP 数据库和稀疏模型可以直接使用。你可以在 Studio 里切换求解器，也可以在命令行指定加速阶段。
 
-**360° 全景图**可直接用于球面重建，支持 cuNLS 加速平差和位姿精化。**鱼眼图像**可按镜头标定模型使用 Ceres 重建。[如何选择相机模型和求解器](#相机模型)
+启用 cuNLS 的版本中，Studio 新项目、增量建图和独立平差**默认使用 cuNLS**。除普通透视相机外，GPU 平差和位姿精化还支持 **7 种鱼眼模型**和 **360° 全景图**。[如何选择相机模型和求解器](#相机模型)
 
 [![cuMAP Studio 中文界面，显示 South Building 的稀疏点云、相机位置与场景控制面板](docs/cumap/studio/model-zh.png)](docs/cumap/studio/model-zh.png)
 
@@ -44,14 +44,15 @@
 | 输入图像 | 相机模型 | 光束法平差与位姿精化 |
 |:--|:--|:--|
 | 已拼接的 360° × 180° 等距柱状全景图，通常为 2:1 | `EQUIRECTANGULAR` | cuNLS 或 Ceres |
-| 单镜头鱼眼图像 | `OPENCV_FISHEYE`、`SIMPLE_RADIAL_FISHEYE`、`RADIAL_FISHEYE` 等[鱼眼模型](doc/cameras.rst) | Ceres · `--CuMap.mode off` |
+| 等距与径向鱼眼 | `SIMPLE_FISHEYE`、`FISHEYE`、`SIMPLE_RADIAL_FISHEYE`、`RADIAL_FISHEYE`、`OPENCV_FISHEYE` | cuNLS 或 Ceres |
+| 薄棱镜鱼眼 | `THIN_PRISM_FISHEYE`、`RAD_TAN_THIN_PRISM_FISHEYE` | cuNLS 或 Ceres |
 | 普通透视照片 | `SIMPLE_PINHOLE`、`PINHOLE`、`SIMPLE_RADIAL`、`RADIAL`、`OPENCV` | cuNLS 或 Ceres |
 
 **全景图**可以直接参与重建，无需切成多张透视图。[cuNLS 投影模型](src/cumap/factors/pixel_projection.cuh)固定图像宽高，计算水平误差时会处理左右接缝。在严格模式下启用 `pose` 后，[增量建图器](src/colmap/sfm/incremental_mapper.cc)还会在满足条件时尝试 GPU PnP RANSAC。若缺少初值或内点检查未通过，则使用 CPU PnP。
 
-**鱼眼图像**应使用与标定一致的相机模型。对于 `OPENCV_FISHEYE`，请通过 `--ImageReader.camera_params` 按 `fx,fy,cx,cy,k1,k2,k3,k4` 的顺序传入标定参数。原始双鱼眼画面可先拆成两个视图分别标定，也可先拼接为完整全景图。鱼眼模型暂不支持 cuNLS 平差，强制启用会报错。
+**鱼眼图像**应使用与标定一致的相机模型。对于 `OPENCV_FISHEYE`，请通过 `--ImageReader.camera_params` 按 `fx,fy,cx,cy,k1,k2,k3,k4` 的顺序传入标定参数。原始双鱼眼画面可先拆成两个视图分别标定，也可先拼接为完整全景图。[CUDA 鱼眼投影与解析雅可比](src/cumap/factors/fisheye.cuh)最多支持 16 个标定参数。`EUCM`、`FOV` 等其他广角模型请选 Ceres。
 
-独立 BA 合成测试中，`EQUIRECTANGULAR` 配合 cuNLS、`OPENCV_FISHEYE` 配合 Ceres 均收敛，每组保留 5 个视图、100 个三维点和 500 条观测。上文三套场景的加速比只针对普通透视照片。
+7 种鱼眼模型均通过了[合成场景下的 Ceres 平差对照与单图位姿精化测试](src/cumap/scene/adapter_test.cc)，以及[解析雅可比的数值差分检查](src/cumap/solver/tests/solve_session_test.cu)。上文三套场景的加速比只针对普通透视照片。
 
 ## 快速开始
 
@@ -104,11 +105,11 @@ New-Item -ItemType Directory -Path "$out\sparse" | Out-Null
 
 | 模式 | 行为 |
 |:--|:--|
-| `off` | 默认模式，沿用 COLMAP 的标准求解路径。 |
-| `strict` | 要求所选阶段使用加速后端，遇到不支持的组合会报错。 |
+| `off` | 沿用 COLMAP 的标准求解路径，可切回 Ceres。 |
+| `strict` | 启用 cuNLS 时，`mapper` 和 `bundle_adjuster` 默认采用该模式。所选阶段必须使用加速后端，遇到不支持的组合会报错。 |
 | `auto` | 当前保留标准求解路径，待设备与规模阈值验证后再启用自动选择。 |
 
-运行独立 `bundle_adjuster` 时可指定 `--CuMap.mode strict --CuMap.stages ba_global`。请先核对 [相机模型及求解器限制](docs/cumap/solver.md)。上述性能对比仅针对增量式 SfM。
+启用 cuNLS 后，`mapper` 默认加速 `ba_local,ba_global,pose`，独立 `bundle_adjuster` 默认加速 `ba_global`。因此示例中的两行求解器设置可以省略。显式求解器设置或位置先验优先，其他命令各自保留原有的选项。请先核对 [相机模型及求解器限制](docs/cumap/solver.md)。上述性能对比仅针对增量式 SfM。
 
 ## 开发与验证
 

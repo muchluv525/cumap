@@ -2,6 +2,11 @@
 
 set(FOLDER_NAME "exe")
 
+if(CUNLS_ENABLED)
+    # sfm.cc is shared by the command-line executable and the test library.
+    set_property(SOURCE sfm.cc APPEND PROPERTY COMPILE_DEFINITIONS CUNLS_ENABLED)
+endif()
+
 if(IS_MSVC)
     add_compile_options("/bigobj")
 endif()

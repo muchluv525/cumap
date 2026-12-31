@@ -103,9 +103,22 @@ OptionManager::OptionManager(bool add_project_options)
 
 void OptionManager::AddCuMapOptions() {
   if (!RegisterOptionGroupOnce("cumap")) return;
-  AddDefaultOption("CuMap.mode", &cumap_options->mode, "{off, auto, strict}");
-  AddDefaultOption("CuMap.stages", &cumap_options->stages,
-                   "all or comma-separated ba_local,ba_global,pose,two_view,triangulation");
+  // The CLI command can provide its own implicit solver profile in PostParse.
+  // Do not advertise the generic fallback as a universal command default.
+  const auto add_solver_option = [&](const char* key,
+                                     std::string* value,
+                                     const char* help) {
+    desc_->add_options()(
+        key,
+        config::value<std::string>(value)->default_value(*value, "command default"),
+        help);
+    RegisterOption(key, value);
+  };
+  add_solver_option("CuMap.mode", &cumap_options->mode,
+                    "{off, auto, strict}. Off unless the command specifies "
+                    "a default solver.");
+  add_solver_option("CuMap.stages", &cumap_options->stages,
+                    "all or comma-separated ba_local,ba_global,pose,two_view,triangulation");
   AddDefaultOption("CuMap.report", &cumap_options->report, "Stage JSON path");
   AddDefaultOption("CuMap.device", &cumap_options->device, "Single GPU index (-1 inherits upstream)");
   AddDefaultOption("CuMap.cache", &cumap_options->cache, "Reuse unchanged GPU topology");
@@ -1512,15 +1525,35 @@ void OptionManager::ResolveCuMapOptions() {
   const auto explicit_option = [&](const char* key) {
     return GetOptionSource(key) != OptionSource::DEFAULT;
   };
-  const auto resolve = [&](const char* key, const char* stage, BundleAdjustmentBackend backend) {
+  const auto resolve = [&](const char* key,
+                           const char* stage,
+                           BundleAdjustmentBackend& backend) {
     if (!explicit_option(key)) return;
-    const bool chosen = c.stages == "all" ||
-       ("," + c.stages + ",").find(std::string(",") + stage + ",") != std::string::npos;
+    // Explicit command-line choices override a different solver saved in a
+    // project. Keep rejecting conflicting choices made on the same CLI.
+    const auto mode_source = GetOptionSource("CuMap.mode");
+    const auto backend_source = GetOptionSource(key);
+    const bool chosen =
+        c.stages == "all" ||
+        ("," + c.stages + ",").find(std::string(",") + stage + ",") !=
+            std::string::npos;
     if (backend == BundleAdjustmentBackend::CUNLS) {
-      if ((c.mode == "off" && explicit_option("CuMap.mode")) || !chosen)
-        throw std::invalid_argument(std::string(key) + " conflicts with CuMap.mode/stages");
-    } else if (chosen && c.mode == "strict" && GetOptionSource(key) == OptionSource::COMMAND_LINE) {
-      throw std::invalid_argument(std::string(key) + " conflicts with CuMap strict mode");
+      if (mode_source == OptionSource::COMMAND_LINE &&
+          backend_source == OptionSource::CONFIG_FILE && c.mode == "off") {
+        backend = BundleAdjustmentBackend::CERES;
+      } else if ((c.mode == "off" && mode_source >= backend_source) ||
+                 (!chosen && GetOptionSource("CuMap.stages") >= backend_source)) {
+        throw std::invalid_argument(std::string(key) +
+                                    " conflicts with CuMap.mode/stages");
+      }
+    } else if (chosen && c.mode == "strict" &&
+               backend_source == OptionSource::COMMAND_LINE) {
+      if (mode_source == OptionSource::CONFIG_FILE) {
+        c.mode = "off";
+      } else {
+        throw std::invalid_argument(std::string(key) +
+                                    " conflicts with CuMap strict mode");
+      }
     }
   };
   resolve("BundleAdjustment.backend", "ba_global", bundle_adjustment->backend);

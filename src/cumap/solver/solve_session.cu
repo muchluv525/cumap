@@ -33,7 +33,7 @@ using pixel::kPose;
 using pixel::kRetained;
 using LM = cunls::LevenbergMarquardtMinimizer;
 constexpr int kThreads = 128;
-constexpr int kModels = 6;
+constexpr int kModels = static_cast<int>(Model::Count);
 
 double Elapsed(Clock::time_point begin) {
   return std::chrono::duration<double, std::milli>(Clock::now() - begin)
@@ -134,7 +134,8 @@ __global__ void PixelKernel(const float* xy,
   const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const size_t f = ids ? ids[i] : (i < count ? i : i % count);
-  const auto s = states + i * (Rig ? 4 : 3);
+  constexpr int base_slots = Rig ? 4 : 3;
+  const auto s = states + i * (base_slots + pixel::kExtended<M>);
   pixel::Evaluate<M, Rig>(s[0],
                           s[1],
                           s[2],
@@ -142,21 +143,23 @@ __global__ void PixelKernel(const float* xy,
                           xy[2 * f],
                           xy[2 * f + 1],
                           r ? r + 2 * i : nullptr,
-                          j ? j + (Rig ? 60 : 42) * i : nullptr);
+                          j ? j + 2 * pixel::kStride<M, Rig> * i : nullptr,
+                          pixel::kExtended<M> ? s[base_slots] : nullptr);
 }
 
 template <bool Rig>
-using PixelBase = std::conditional_t<Rig,
-                                     cunls::SizedFactorBatch<2, 9, 9, 3, 9>,
-                                     cunls::SizedFactorBatch<2, 9, 9, 3>>;
-
-template <bool Rig>
-class Pixels final : public PixelBase<Rig> {
+class Pixels final : public cunls::FactorBatch {
  public:
-  using Base = PixelBase<Rig>;
   Pixels(const float* xy, size_t count, Model model)
-      : Base(count), xy_(xy), model_(model) {
+      : cunls::FactorBatch(count), xy_(xy), model_(model) {
     this->SetNumActiveFactors(count);
+  }
+  size_t ResidualsSize() const override { return 2; }
+  std::vector<size_t> StateSizes() const override {
+    std::vector<size_t> slots{kRetained, kRetained, 3};
+    if constexpr (Rig) slots.push_back(kRetained);
+    if (Layout(model_).Extended()) slots.push_back(kRetained);
+    return slots;
   }
   bool Evaluate(float* r,
                 float* j,
@@ -179,6 +182,13 @@ class Pixels final : public PixelBase<Rig> {
       CUMAP_CASE(SimpleRadial);
       CUMAP_CASE(Radial);
       CUMAP_CASE(OpenCV);
+      CUMAP_CASE(OpenCVFisheye);
+      CUMAP_CASE(SimpleRadialFisheye);
+      CUMAP_CASE(RadialFisheye);
+      CUMAP_CASE(ThinPrismFisheye);
+      CUMAP_CASE(RadTanThinPrismFisheye);
+      CUMAP_CASE(SimpleFisheye);
+      CUMAP_CASE(Fisheye);
       CUMAP_CASE(Equirectangular);
       default:
         return false;
@@ -318,6 +328,7 @@ struct Bucket {
 
 struct Packed {
   std::vector<float> poses, cameras, points;
+  std::vector<int> camera_offsets;
   std::vector<int> fixed_poses, fixed_cameras, fixed_points;
   std::vector<int> prior_cameras, prior_params;
   std::array<Bucket, kModels * 2> buckets;
@@ -325,6 +336,7 @@ struct Packed {
   void Clear() {
     poses.clear();
     cameras.clear();
+    camera_offsets.clear();
     points.clear();
     fixed_poses.clear();
     fixed_cameras.clear();
@@ -358,8 +370,8 @@ const Packed& Pack(const Scene& scene, const SolveOptions& opts) {
   const size_t np = scene.poses.size(), nc = scene.cameras.size();
   const size_t nx = scene.points.size(), no = scene.observations.size();
   Require(np && nc && nx && no, "Empty BA graph");
-  Require(np <= INT_MAX / kPose && nc <= INT_MAX / kCamera &&
-              nx <= INT_MAX / 3 && no <= INT_MAX / 60,
+  Require(np <= INT_MAX / kPose && nc <= INT_MAX / (2 * kCamera) &&
+              nx <= INT_MAX / 3 && no <= INT_MAX / 78,
           "Graph exceeds 32-bit cuNLS indexing");
   Require(opts.max_iterations > 0 && PackFloat(opts.loss_weight) > 0 &&
               PackFloat(opts.extra_params_weight) >= 0,
@@ -385,25 +397,31 @@ const Packed& Pack(const Scene& scene, const SolveOptions& opts) {
     for (double x : p.matrix) b.poses.push_back(PackFloat(x));
     b.poses.push_back(static_cast<float>(mask));
   }
-  constexpr int counts[] = {3, 4, 4, 5, 8, 2};
-  constexpr int extras[] = {3, 4, 3, 3, 4, 2};
+  // Keep both halves of a thin-prism camera in the same batch. They use
+  // consecutive state IDs, shared by all views of the original camera.
+  b.camera_offsets.reserve(nc);
   for (int i = 0; i < static_cast<int>(nc); ++i) {
     const auto& c = scene.cameras[i];
-    const int m = static_cast<int>(c.model);
-    Require(m >= 0 && m < kModels, "Unsupported camera model");
-    int mask = 0;
-    for (int k = 0; k < 8; ++k) {
-      b.cameras.push_back(PackFloat(c.params[k]));
-      if (!c.refine[k]) continue;
-      Require(k < counts[m], "Active camera parameter out of bounds");
-      mask |= 1 << k;
-      if (opts.extra_params_weight > 0 && k >= extras[m]) {
-        b.prior_cameras.push_back(i);
-        b.prior_params.push_back(k);
+    const auto layout = Layout(c.model);
+    Require(layout.params > 0, "Unsupported camera model");
+    for (int k = layout.params; k < static_cast<int>(c.refine.size()); ++k)
+      Require(!c.refine[k], "Active camera parameter out of bounds");
+    b.camera_offsets.push_back(static_cast<int>(b.cameras.size() / kCamera));
+    for (int base = 0; base < layout.params; base += 8) {
+      const int state = static_cast<int>(b.cameras.size() / kCamera);
+      int mask = 0;
+      for (int k = 0; k < 8; ++k) {
+        b.cameras.push_back(PackFloat(c.params[base + k]));
+        if (!c.refine[base + k]) continue;
+        mask |= 1 << k;
+        if (opts.extra_params_weight > 0 && base + k >= layout.first_extra) {
+          b.prior_cameras.push_back(state);
+          b.prior_params.push_back(k);
+        }
       }
+      if (!mask) b.fixed_cameras.push_back(state);
+      b.cameras.push_back(static_cast<float>(mask));
     }
-    if (!mask) b.fixed_cameras.push_back(i);
-    b.cameras.push_back(static_cast<float>(mask));
   }
   for (int i = 0; i < static_cast<int>(nx); ++i) {
     const auto& x = scene.points[i];
@@ -421,16 +439,20 @@ const Packed& Pack(const Scene& scene, const SolveOptions& opts) {
                         (o.extrinsic >= 0)];
   }
   for (size_t i = 0; i < b.buckets.size(); ++i) {
-    b.buckets[i].indices.reserve(counts_per_bucket[i] * (3 + (i & 1)));
+    const bool extended = Layout(static_cast<Model>(i / 2)).Extended();
+    b.buckets[i].indices.reserve(counts_per_bucket[i] * (3 + (i & 1) + extended));
     b.buckets[i].xy.reserve(counts_per_bucket[i] * 2);
   }
   for (const auto& o : scene.observations) {
     auto& g =
         b.buckets[2 * int(scene.cameras[o.camera].model) + (o.extrinsic >= 0)];
     g.indices.push_back(o.pose);
-    g.indices.push_back(o.camera);
+    const int state = b.camera_offsets[o.camera];
+    g.indices.push_back(state);
     g.indices.push_back(o.point);
     if (o.extrinsic >= 0) g.indices.push_back(o.extrinsic);
+    if (Layout(scene.cameras[o.camera].model).Extended())
+      g.indices.push_back(state + 1);
     g.xy.push_back(PackFloat(o.x));
     g.xy.push_back(PackFloat(o.y));
   }
@@ -542,6 +564,7 @@ struct SolveSession::Impl {
         g.batches.push_back(
             std::make_unique<Pixels<false>>(xy[i].Data(), n, model));
       }
+      if (Layout(model).Extended()) slots.push_back(g.cameras.get());
       g.problem.AddFactorBatch(g.batches.back().get(),
                                g.scaled ? g.scaled.get() : g.loss.get(),
                                slots,
@@ -591,7 +614,7 @@ struct SolveSession::Impl {
     Range range("cuMAP readback");
     auto s = stream.GetStream();
     if (fixed_pose.Host().size() < scene.poses.size()) pose.Download(s, stats);
-    if (fixed_camera.Host().size() < scene.cameras.size())
+    if (fixed_camera.Host().size() < camera.Host().size() / kCamera)
       camera.Download(s, stats);
     if (fixed_point.Host().size() < scene.points.size())
       point.Download(s, stats);
@@ -632,10 +655,14 @@ struct SolveSession::Impl {
           update(p.matrix[4 * k + 3], out[4 * k + 3]);
       }
     }
-    for (size_t i = 0; i < scene.cameras.size(); ++i) {
-      auto& c = scene.cameras[i];
-      for (int k = 0; k < 8; ++k) {
-        if (c.refine[k]) update(c.params[k], camera.Host()[i * kCamera + k]);
+    size_t offset = 0;
+    for (auto& c : scene.cameras) {
+      for (int base = 0; base < Layout(c.model).params; base += 8) {
+        for (int k = 0; k < 8; ++k) {
+          if (c.refine[base + k])
+            update(c.params[base + k], camera.Host()[offset + k]);
+        }
+        offset += kCamera;
       }
     }
     for (size_t i = 0; i < scene.points.size(); ++i) {

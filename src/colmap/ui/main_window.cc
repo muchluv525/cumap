@@ -144,6 +144,25 @@ void ApplyLogOptions(const std::string& log_target,
 #endif
 }
 
+// The Studio selector controls both incremental mapping and standalone BA.
+// Respect explicit settings from the CLI or an existing project. Configure
+// the CUDA runtime only when the user starts a solver job.
+void SelectDefaultStudioSolver(OptionManager& options) {
+  if (!StudioBackendAvailable() || options.mapper->use_prior_position ||
+      options.bundle_adjustment->pose_prior.use_position) {
+    return;
+  }
+  for (const auto* key : {"CuMap.mode",
+                          "Mapper.ba_local_backend",
+                          "Mapper.ba_global_backend",
+                          "BundleAdjustment.backend"}) {
+    if (options.GetOptionSource(key) != OptionManager::OptionSource::DEFAULT) {
+      return;
+    }
+  }
+  ApplyStudioBackend(options, true);
+}
+
 }  // anonymous namespace
 
 MainWindow::MainWindow(OptionManager options)
@@ -179,6 +198,7 @@ MainWindow::MainWindow(OptionManager options)
   UpdateMapperControls();
 
   options_.AddAllOptions();
+  SelectDefaultStudioSolver(options_);
   studio_ = new StudioShell(this);
   studio_->Refresh();
 }
@@ -219,7 +239,9 @@ void MainWindow::ImportReconstruction(
 
   bool edit_project = false;
   if (ExistsFile(project_path)) {
-    options_.ReRead(project_path);
+    if (options_.ReRead(project_path)) {
+      SelectDefaultStudioSolver(options_);
+    }
   } else {
     QMessageBox::StandardButton reply = QMessageBox::question(
         this,
@@ -980,6 +1002,7 @@ bool MainWindow::ProjectOpen() {
   }
 
   if (options_.ReRead(project_path)) {
+    SelectDefaultStudioSolver(options_);
     *options_.project_path = project_path;
     project_widget_->SetDatabasePath(*options_.database_path);
     project_widget_->SetImagePath(*options_.image_path);
@@ -1704,11 +1727,13 @@ void MainWindow::SetOptions() {
   } else {
     LOG(FATAL_THROW) << "Quality level does not exist";
   }
+  SelectDefaultStudioSolver(options_);
 }
 
 void MainWindow::ResetOptions() {
   const bool kResetPaths = false;
   options_.ResetOptions(kResetPaths);
+  SelectDefaultStudioSolver(options_);
 }
 
 void MainWindow::SetLogOptions() {

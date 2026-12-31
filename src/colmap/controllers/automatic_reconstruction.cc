@@ -26,6 +26,7 @@
 #include "colmap/scene/database.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/misc.h"
+#include "cumap/runtime/runtime.h"
 
 namespace colmap {
 
@@ -425,6 +426,21 @@ void AutomaticReconstructionController::RunSparseMapper() {
 
   CreateDirIfNotExists(sparse_path);
   reconstruction_manager_->Write(sparse_path);
+  // Automatic reconstruction owns a private OptionManager. Persist the
+  // effective solver instead of writing CUNLS backends together with the
+  // generic mode=off, a combination rejected when reopening the project.
+  if (options_.mapper == Mapper::INCREMENTAL) {
+    auto& saved = *option_manager_.cumap_options;
+    const auto& active = cumap::Settings();
+    if (active.mode == "strict") {
+      saved = active;
+      saved.report.clear();  // Reports belong to the completed invocation.
+    } else if (options_.ba_backend == BundleAdjustmentBackend::CUNLS) {
+      saved.mode = "strict";
+      saved.stages = "ba_local,ba_global";
+      saved.device = active.device;
+    }
+  }
   option_manager_.Write(sparse_path / "project.ini");
 }
 
