@@ -109,6 +109,33 @@ TEST(StereoFusion, Integration) {
     EXPECT_GT(vis.size(), 0);
   }
 
+  // Keep the traversal order deterministic for a direct comparison of the
+  // eager input views and the evictable workspace. Include the exact ordering
+  // of image indices within each .vis record.
+  auto comparison_options = options;
+  comparison_options.num_threads = 1;
+  StereoFusion eager(comparison_options, temp_dir, "COLMAP", "", "geometric");
+  eager.Run();
+  comparison_options.use_cache = true;
+  StereoFusion cached(comparison_options, temp_dir, "COLMAP", "", "geometric");
+  cached.Run();
+  ASSERT_FALSE(eager.GetFusedPoints().empty());
+  ASSERT_EQ(eager.GetFusedPoints().size(), cached.GetFusedPoints().size());
+  EXPECT_EQ(eager.GetFusedPointsVisibility(), cached.GetFusedPointsVisibility());
+  for (size_t i = 0; i < eager.GetFusedPoints().size(); ++i) {
+    const auto& a = eager.GetFusedPoints()[i];
+    const auto& b = cached.GetFusedPoints()[i];
+    EXPECT_EQ(a.x, b.x);
+    EXPECT_EQ(a.y, b.y);
+    EXPECT_EQ(a.z, b.z);
+    EXPECT_EQ(a.nx, b.nx);
+    EXPECT_EQ(a.ny, b.ny);
+    EXPECT_EQ(a.nz, b.nz);
+    EXPECT_EQ(a.r, b.r);
+    EXPECT_EQ(a.g, b.g);
+    EXPECT_EQ(a.b, b.b);
+  }
+
   bool stop_checked = false;
   StereoFusion cancelled_fusion(options, temp_dir, "COLMAP", "", "geometric");
   cancelled_fusion.SetCheckIfStoppedFunc([&stop_checked]() {

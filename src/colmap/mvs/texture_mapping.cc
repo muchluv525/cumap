@@ -273,13 +273,67 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
         images[ii].GetR(), images[ii].GetT(), camera_centers[ii].data());
   }
 
-  std::vector<int> view_per_face(num_faces, -1);
-  // Smoothing only needs positive-score eligibility, not the scores themselves.
-  std::vector<uint8_t> eligible_views;
-  if (options.view_selection_smoothing_iterations > 0) {
-    eligible_views.resize(num_faces * num_images, 0);
-  }
+  // A positive projection score is necessary, but not sufficient, to
+  // switch views during smoothing. Recompute it only for a winning neighbor
+  // instead of storing a dense face-by-image eligibility table.
+  struct FaceGeometry {
+    Eigen::Vector3f centroid;
+    std::array<Eigen::Vector3f, 3> verts;
+  };
+  const auto geometry = [&](size_t fi) {
+    const auto idx = GetFaceIndices(mesh.faces[fi]);
+    const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
+    const Eigen::Vector3f v1 = GetVertex(mesh, idx[1]);
+    const Eigen::Vector3f v2 = GetVertex(mesh, idx[2]);
+    return FaceGeometry{(v0 + v1 + v2) / 3.0f, {v0, v1, v2}};
+  };
+  const auto projected_area = [&](const FaceGeometry& face,
+                                  size_t fi,
+                                  size_t ii) -> double {
+    const Image& img = images[ii];
+    const Eigen::Vector3f view_dir =
+        (camera_centers[ii] - face.centroid).normalized();
+    if (face_normals[fi].dot(view_dir) <
+        static_cast<float>(options.min_cos_normal_angle)) {
+      return -1.0;
+    }
 
+    int visible_count = 0;
+    std::array<Eigen::Vector2f, 3> proj;
+    for (int vi = 0; vi < 3; ++vi) {
+      if (ProjectPointDepth(img.GetP(), face.verts[vi]) <= 0) return -1.0;
+      proj[vi] = ProjectPoint(img.GetP(), face.verts[vi]);
+      if (proj[vi].x() >= 0 &&
+          proj[vi].x() < static_cast<float>(img.GetWidth()) &&
+          proj[vi].y() >= 0 &&
+          proj[vi].y() < static_cast<float>(img.GetHeight())) {
+        ++visible_count;
+      } else if (visible_count + (2 - vi) < options.min_visible_vertices) {
+        return -1.0;
+      }
+    }
+
+    const Eigen::Vector2f e1 = proj[1] - proj[0];
+    const Eigen::Vector2f e2 = proj[2] - proj[0];
+    return std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
+                    static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+  };
+  const auto unoccluded = [&](const FaceGeometry& face, size_t fi, size_t ii) {
+#if defined(COLMAP_CGAL_ENABLED)
+    for (const auto& vertex : face.verts) {
+      if (occlusion_tester.IsOccluded(camera_centers[ii], vertex, fi)) {
+        return false;
+      }
+    }
+#else
+    (void)face;
+    (void)fi;
+    (void)ii;
+#endif
+    return true;
+  };
+
+  std::vector<int> view_per_face(num_faces, -1);
 #ifdef _OPENMP
   [[maybe_unused]] const int num_threads =
       options.num_threads > 0
@@ -288,98 +342,58 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 #pragma omp parallel for schedule(dynamic) num_threads(num_threads)
 #endif
   for (int64_t fi = 0; fi < static_cast<int64_t>(num_faces); ++fi) {
-    const Eigen::Vector3f& normal = face_normals[fi];
-    if (normal.squaredNorm() < 1e-10f) continue;
-
-    const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-    const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
-    const Eigen::Vector3f v1 = GetVertex(mesh, idx[1]);
-    const Eigen::Vector3f v2 = GetVertex(mesh, idx[2]);
-    const Eigen::Vector3f centroid = (v0 + v1 + v2) / 3.0f;
-    const std::array<Eigen::Vector3f, 3> verts = {v0, v1, v2};
+    if (face_normals[fi].squaredNorm() < 1e-10f) continue;
+    const auto face = geometry(fi);
     double best_score = -1.0;
-
     for (size_t ii = 0; ii < num_images; ++ii) {
-      const Image& img = images[ii];
-      const Eigen::Vector3f& cam_center = camera_centers[ii];
-
-      const Eigen::Vector3f view_dir = (cam_center - centroid).normalized();
-      const float cos_angle = normal.dot(view_dir);
-      if (cos_angle < static_cast<float>(options.min_cos_normal_angle)) {
-        continue;
-      }
-
-      int visible_count = 0;
-      std::array<Eigen::Vector2f, 3> proj;
-      bool behind_camera = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
-        if (depth <= 0) {
-          behind_camera = true;
-          break;
-        }
-        proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
-        if (proj[vi].x() >= 0 &&
-            proj[vi].x() < static_cast<float>(img.GetWidth()) &&
-            proj[vi].y() >= 0 &&
-            proj[vi].y() < static_cast<float>(img.GetHeight())) {
-          ++visible_count;
-        }
-      }
-      if (behind_camera) continue;
-      if (visible_count < options.min_visible_vertices) continue;
-
-#if defined(COLMAP_CGAL_ENABLED)
-      bool occluded = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        if (occlusion_tester.IsOccluded(cam_center, verts[vi], fi)) {
-          occluded = true;
-          break;
-        }
-      }
-      if (occluded) continue;
-#endif
-
-      const Eigen::Vector2f e1 = proj[1] - proj[0];
-      const Eigen::Vector2f e2 = proj[2] - proj[0];
-      const double area =
-          std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
-                   static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
-      if (!eligible_views.empty()) {
-        eligible_views[fi * num_images + ii] = area > 0;
-      }
-      if (area > best_score) {
+      const double area = projected_area(face, fi, ii);
+      // A tie cannot displace the earlier image. Only trace rays for
+      // candidates that can improve on the best *unoccluded* score.
+      if (area > best_score && unoccluded(face, fi, ii)) {
         best_score = area;
         view_per_face[fi] = static_cast<int>(ii);
       }
     }
   }
 
+  if (options.view_selection_smoothing_iterations == 0) return view_per_face;
+  std::vector<int> new_views(num_faces, -1);
   for (int iter = 0; iter < options.view_selection_smoothing_iterations;
        ++iter) {
-    std::vector<int> new_views = view_per_face;
-    for (size_t fi = 0; fi < num_faces; ++fi) {
-      if (view_per_face[fi] < 0) continue;
+    // Each iteration reads only the previous labels. Unassigned faces
+    // remain unassigned in both buffers.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(num_threads)
+#endif
+    for (int64_t fi = 0; fi < static_cast<int64_t>(num_faces); ++fi) {
+      const int current = view_per_face[fi];
+      if (current < 0) continue;
+      new_views[fi] = current;
+      const auto& neighbors = adjacency[fi];
+      if (std::all_of(neighbors.begin(), neighbors.end(), [&](size_t ni) {
+            return view_per_face[ni] < 0 || view_per_face[ni] == current;
+          })) {
+        continue;
+      }
 
       NodeHashMap<int, int> label_counts;
-      for (const size_t ni : adjacency[fi]) {
+      for (const size_t ni : neighbors) {
         if (view_per_face[ni] >= 0) {
           ++label_counts[view_per_face[ni]];
         }
       }
-
-      int best_label = view_per_face[fi];
-      int best_count =
-          label_counts.count(best_label) ? label_counts[best_label] : 0;
+      int best_count = label_counts.count(current) ? label_counts[current] : 0;
       for (const auto& [label, count] : label_counts) {
-        if (count > best_count && eligible_views[fi * num_images + label]) {
+        if (count <= best_count) continue;
+        const auto face = geometry(fi);
+        if (projected_area(face, fi, label) > 0 &&
+            unoccluded(face, fi, label)) {
           best_count = count;
-          best_label = label;
+          new_views[fi] = label;
         }
       }
-      new_views[fi] = best_label;
     }
-    view_per_face = new_views;
+    view_per_face.swap(new_views);
   }
 
   return view_per_face;

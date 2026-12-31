@@ -37,6 +37,10 @@ These are five-run medians from the Windows CLI on one RTX 4070 Ti SUPER. Both b
 
 The fourth dataset, **Graham Hall**, completed standalone BA only. The upstream mapper hit the two-hour limit, so all three averages above use the same three complete scenes. See [test conditions and limitations](docs/cumap/benchmarks.md) and the [50 paired measurements](docs/cumap/benchmark-summary.csv).
 
+## Dense reconstruction
+
+On 12 undistorted South Building images, CUDA PatchMatch took **149.22 s** versus 195.59 s on the previous cuMAP build (**1.31×**). All 72 stereo files matched byte for byte. Single-thread fusion produced the same 123,797 points and visibility records. The mesh and atlas also matched when textured from a fixed input mesh. See the [dense test and its limits](docs/cumap/dense.md) and [comparison script](tools/cumap/compare_dense.py).
+
 ## Camera models
 
 In Studio, choose the camera model under **Processing → Feature extraction**. On the CLI, set `--ImageReader.camera_model` during `feature_extractor` and choose the solver when running `mapper`. Existing databases already store the camera model.

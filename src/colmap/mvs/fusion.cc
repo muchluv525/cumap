@@ -48,10 +48,20 @@ int FindNextImage(const std::vector<std::vector<int>>& overlapping_images,
 
 }  // namespace internal
 
-// Scratch belongs to one row task and retains capacity only within that task.
-struct StereoFusion::FusionBuffers {
+// Row tasks on one worker run serially. Retain scratch capacity across rows
+// and images, but never keep references into an evictable CachedWorkspace.
+struct alignas(64) StereoFusion::FusionBuffers {
+  struct Inputs {
+    const float* depths = nullptr;
+    const NormalMap* normals = nullptr;
+    const Bitmap* bitmap = nullptr;
+  };
+
+  const Inputs* inputs = nullptr;
+
   void Clear() {
     fusion_queue.clear();
+    image_ids.clear();
     fused_point_x.clear();
     fused_point_y.clear();
     fused_point_z.clear();
@@ -64,6 +74,7 @@ struct StereoFusion::FusionBuffers {
   }
 
   std::vector<FusionData> fusion_queue;
+  std::vector<int> image_ids;
   std::vector<float> fused_point_x;
   std::vector<float> fused_point_y;
   std::vector<float> fused_point_z;
@@ -199,6 +210,7 @@ void StereoFusion::Run() {
   P_.resize(model.images.size());
   inv_P_.resize(model.images.size());
   inv_R_.resize(model.images.size());
+  std::vector<FusionBuffers::Inputs> inputs(model.images.size());
 
   for (const auto& image_name : image_names) {
     const int image_idx = model.GetImageIdx(image_name);
@@ -214,6 +226,11 @@ void StereoFusion::Run() {
 
     const auto& image = model.images.at(image_idx);
     const auto& depth_map = workspace_->GetDepthMap(image_idx);
+    if (!options_.use_cache) {
+      inputs[image_idx] = {depth_map.GetPtr(),
+                           &workspace_->GetNormalMap(image_idx),
+                           &workspace_->GetBitmap(image_idx)};
+    }
 
     used_images_.at(image_idx) = true;
 
@@ -247,6 +264,8 @@ void StereoFusion::Run() {
   }
 
   LOG(INFO) << StringPrintf("Starting fusion with %d threads", num_threads);
+  std::vector<FusionBuffers> worker_buffers(num_threads);
+  for (auto& buffers : worker_buffers) buffers.inputs = inputs.data();
   ThreadPool thread_pool(num_threads);
 
   // Using a row stride of 10 to avoid starting parallel processing in rows that
@@ -258,13 +277,17 @@ void StereoFusion::Run() {
                                     const int width,
                                     const int image_idx) {
     const auto& fused_pixel_mask = fused_pixel_masks_[image_idx];
-    FusionBuffers buffers;
+    const float* depths = inputs[image_idx].depths;
     const int row_end = std::min(height, row_start + kRowStride);
     const int thread_id = thread_pool.GetThreadIndex();
+    auto& buffers = worker_buffers[thread_id];
     for (int row = row_start; row < row_end; ++row) {
+      const size_t offset = static_cast<size_t>(row) * width;
       for (int col = 0; col < width; ++col) {
-        if (fused_pixel_mask[static_cast<size_t>(row) * width + col].load(
-                std::memory_order_relaxed) > 0) {
+        // Filtered depth maps often contain large empty regions. Skip these
+        // seeds before resetting the traversal stack and aggregation buffers.
+        if (fused_pixel_mask[offset + col].load(std::memory_order_relaxed) > 0 ||
+            (depths && depths[offset + col] <= 0.0f)) {
           continue;
         }
         Fuse(thread_id, image_idx, row, col, buffers);
@@ -303,6 +326,7 @@ void StereoFusion::Run() {
     fused_images_.at(image_idx) = true;
     if (!options_.use_cache && used_images_.at(image_idx)) {
       // Row tasks have joined, and later traversal skips fused images.
+      inputs[image_idx] = {};
       workspace_->ReleaseEagerImageInputs(image_idx);
     }
 
@@ -399,7 +423,7 @@ void StereoFusion::Fuse(const int thread_id,
   auto& fused_point_r = buffers.fused_point_r;
   auto& fused_point_g = buffers.fused_point_g;
   auto& fused_point_b = buffers.fused_point_b;
-  FlatHashSet<int> fused_point_visibility;
+  auto& image_ids = buffers.image_ids;
 
   while (!fusion_queue.empty()) {
     const auto data = fusion_queue.back();
@@ -412,15 +436,17 @@ void StereoFusion::Fuse(const int thread_id,
 
     // Check if pixel already fused.
     const int width = depth_map_sizes_.at(image_idx).first;
-    auto& fused_pixel = fused_pixel_masks_.at(
-        image_idx)[static_cast<size_t>(row) * width + col];
+    const size_t pixel_idx = static_cast<size_t>(row) * width + col;
+    auto& fused_pixel = fused_pixel_masks_.at(image_idx)[pixel_idx];
     // The flag carries only its own value; it does not publish point data.
     if (fused_pixel.load(std::memory_order_relaxed) > 0) {
       continue;
     }
 
-    const auto& depth_map = workspace_->GetDepthMap(image_idx);
-    const float depth = depth_map.Get(row, col);
+    const auto& input = buffers.inputs[image_idx];
+    const float depth = input.depths
+                            ? input.depths[pixel_idx]
+                            : workspace_->GetDepthMap(image_idx).Get(row, col);
 
     // Pixels with negative depth are filtered.
     if (depth <= 0.0f) {
@@ -450,7 +476,8 @@ void StereoFusion::Fuse(const int thread_id,
     }
 
     // Determine normal direction in global reference frame.
-    const auto& normal_map = workspace_->GetNormalMap(image_idx);
+    const auto& normal_map =
+        input.normals ? *input.normals : workspace_->GetNormalMap(image_idx);
     const Eigen::Vector3f normal =
         inv_R_.at(image_idx) * Eigen::Vector3f(normal_map.Get(row, col, 0),
                                                normal_map.Get(row, col, 1),
@@ -471,10 +498,13 @@ void StereoFusion::Fuse(const int thread_id,
 
     // Read the color of the pixel.
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
+    const Bitmap& bitmap =
+        input.bitmap ? *input.bitmap : workspace_->GetBitmap(image_idx);
     const auto color =
-        workspace_->GetBitmap(image_idx)
-            .InterpolateNearestNeighbor(col / bitmap_scale.first,
-                                        row / bitmap_scale.second)
+        (bitmap_scale.first == 1.0f && bitmap_scale.second == 1.0f
+             ? bitmap.GetPixel(col, row)
+             : bitmap.InterpolateNearestNeighbor(col / bitmap_scale.first,
+                                                 row / bitmap_scale.second))
             .value_or(BitmapColor<uint8_t>(0));
 
     // Set the current pixel as visited.
@@ -500,7 +530,7 @@ void StereoFusion::Fuse(const int thread_id,
     fused_point_r.push_back(color.r);
     fused_point_g.push_back(color.g);
     fused_point_b.push_back(color.b);
-    fused_point_visibility.insert(image_idx);
+    image_ids.push_back(image_idx);
 
     // Remember the first pixel as the reference.
     if (traversal_depth == 0) {
@@ -532,6 +562,14 @@ void StereoFusion::Fuse(const int thread_id,
       const auto& depth_map_size = depth_map_sizes_.at(next_image_idx);
       if (next_col < 0 || next_row < 0 || next_col >= depth_map_size.first ||
           next_row >= depth_map_size.second) {
+        continue;
+      }
+      // Masks only transition from available to visited. Reject known
+      // duplicates now and still recheck on pop for later visits/races.
+      const size_t next_idx =
+          static_cast<size_t>(next_row) * depth_map_size.first + next_col;
+      if (fused_pixel_masks_[next_image_idx][next_idx].load(
+              std::memory_order_relaxed) > 0) {
         continue;
       }
       fusion_queue.emplace_back(
@@ -567,6 +605,10 @@ void StereoFusion::Fuse(const int thread_id,
     fused_point.b =
         TruncateCast<float, uint8_t>(std::round(Median(fused_point_b)));
 
+    // Most unsuccessful seeds need no hash allocation. Preserve the original
+    // insertion sequence and initial capacity for byte-identical .vis order.
+    FlatHashSet<int> fused_point_visibility;
+    for (const int id : image_ids) fused_point_visibility.insert(id);
     task_fused_points_[thread_id].push_back(fused_point);
     task_fused_points_visibility_[thread_id].emplace_back(
         fused_point_visibility.begin(), fused_point_visibility.end());

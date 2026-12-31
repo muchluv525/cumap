@@ -37,6 +37,10 @@
 
 第四套数据 **Graham Hall** 完成了独立 BA 对照。原版建图触发两小时超时限制，端到端测试未运行。为保持可比性，上图三项均值只统计完整跑完的三个场景。[测试条件与限制](docs/cumap/benchmarks.md) · [50 组配对原始测量值](docs/cumap/benchmark-summary.csv)
 
+## 稠密重建
+
+在 South Building 的 12 张去畸变图像上，CUDA PatchMatch 耗时从上一版 cuMAP 的 195.59 秒降至 **149.22 秒（1.31×）**。72 个稠密文件逐字节一致。单线程融合得到相同的 123,797 个点及可见性记录。使用同一份输入网格时，贴图后的网格与纹理图也完全一致。[测试条件与适用范围](docs/cumap/dense.md) · [双版本对照脚本](tools/cumap/compare_dense.py)
+
 ## 相机模型
 
 在 Studio 的 **处理 → 特征提取** 中选择相机模型。使用命令行时，在 `feature_extractor` 阶段指定 `--ImageReader.camera_model`，运行 `mapper` 时再选择求解器。已有数据库会沿用其中记录的相机模型。

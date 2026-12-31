@@ -34,7 +34,10 @@ PlyMesh MakeTriangleMesh() {
 // In COLMAP convention: P_cam = R * P_world + T, camera looks along +Z_cam.
 // To look along -Z_world, use 180° rotation around X: R maps -Z_world to
 // +Z_cam.
-Image MakeTestImage(int width, int height, const BitmapColor<uint8_t>& color) {
+Image MakeTestImage(int width,
+                    int height,
+                    const BitmapColor<uint8_t>& color,
+                    float center_x = 0.5f) {
   // K: focal length = width, principal point at center.
   float K[9] = {0};
   K[0] = static_cast<float>(width);          // fx
@@ -47,9 +50,8 @@ Image MakeTestImage(int width, int height, const BitmapColor<uint8_t>& color) {
   // This makes the camera look along -Z in world, with +Y up.
   float R[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
 
-  // C = (0.5, 0.5, 5), T = -R*C.
-  // T = -[1,0,0;0,-1,0;0,0,-1] * [0.5,0.5,5] = [-0.5, 0.5, 5]
-  float T[3] = {-0.5f, 0.5f, 5.0f};
+  // C = (center_x, 0.5, 5), T = -R*C.
+  float T[3] = {-center_x, 0.5f, 5.0f};
 
   Image image("test_image.png",
               static_cast<size_t>(width),
@@ -405,6 +407,40 @@ TEST(MeshTextureMapping, NeighborSmoothing) {
   for (size_t i = 1; i < result.face_view_ids.size(); ++i) {
     EXPECT_EQ(result.face_view_ids[i], first_view);
   }
+}
+
+TEST(MeshTextureMapping, SmoothingRechecksLowerScoringView) {
+  PlyMesh mesh = MakeTriangleMesh();
+  // Vertex 3 lies outside view 0, but both triangles fit into view 1.
+  mesh.vertices[3].x = -2.2f;
+  const std::vector<Image> images = {
+      MakeTestImage(128, 128, BitmapColor<uint8_t>(200)),
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(100), -1.0f)};
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.inpaint_radius = 0;
+  options.num_threads = 2;
+  options.view_selection_smoothing_iterations = 0;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{0, 1}));
+
+  // The lower-scoring camera lost the initial comparison for face 0, but
+  // wins the neighbor vote. Face 1 cannot switch to the cropped camera.
+  options.view_selection_smoothing_iterations = 1;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{1, 1}));
+
+#if defined(COLMAP_CGAL_ENABLED)
+  // Block only the ray from camera 1 to vertex 1 at its midpoint. The
+  // blocker faces away from both cameras and has no texture of its own.
+  mesh.vertices.emplace_back(-0.05f, 0.20f, 2.5f);
+  mesh.vertices.emplace_back(0.00f, 0.30f, 2.5f);
+  mesh.vertices.emplace_back(0.05f, 0.20f, 2.5f);
+  mesh.faces.emplace_back(4, 5, 6);
+  options.view_selection_smoothing_iterations = 3;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{0, 1, -1}));
+#endif
 }
 
 TEST(MeshTextureMapping, CubeAdjacency) {

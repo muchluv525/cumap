@@ -474,6 +474,11 @@ struct PhotoConsistencyCostComputer {
   const float* normal = nullptr;
 
   __device__ inline void Read(const int row) {
+    // Idle columns in a partial block must not shift the shared window
+    // while active columns are still reading the previous row.
+    if (row > 0) {
+      __syncthreads();
+    }
     local_ref_image.Read(row);
     __syncthreads();
   }
@@ -915,6 +920,7 @@ __global__ void ComputeInitialCost(
 }
 
 struct SweepOptions {
+  int rotation = 0;
   float perturbation = 1.0f;
   float depth_min = 0.0f;
   float depth_max = 1.0f;
@@ -1024,9 +1030,27 @@ __global__ void SweepFromTopToBottom(
   // Cuda PRNG state for random sampling.
   curandState rand_state;
 
+  // Only the top edge of the rotated image supplies RNG states. Map it
+  // back to the initial image, including the shared corners of adjacent
+  // sweeps, instead of allocating and rotating an entire curandState map.
+  int rng_row = 0;
+  int rng_col = col;
   if (col < cost_map.GetWidth()) {
-    // Read random state for current column.
-    rand_state = rand_state_map.Get(0, col);
+    switch (options.rotation) {
+      case 1:
+        rng_row = col;
+        rng_col = rand_state_map.GetWidth() - 1;
+        break;
+      case 2:
+        rng_row = rand_state_map.GetHeight() - 1;
+        rng_col = rand_state_map.GetWidth() - 1 - col;
+        break;
+      case 3:
+        rng_row = rand_state_map.GetHeight() - 1 - col;
+        rng_col = 0;
+        break;
+    }
+    rand_state = rand_state_map.Get(rng_row, rng_col);
     // Parameters for first row in column.
     prev_param_state.depth = depth_map.Get(0, col);
     normal_map.GetSlice(0, col, prev_param_state.normal);
@@ -1135,51 +1159,129 @@ __global__ void SweepFromTopToBottom(
                                        rand_param_state.normal,
                                        curr_param_state.normal};
 
-    for (int sample = 0; sample < options.num_samples; ++sample) {
-      const float rand_prob = curand_uniform(&rand_state) - FLT_EPSILON;
+    // For windows with at most nine samples the compiler fully unrolls
+    // the NCC computation. Keep the original evaluation order here, since
+    // regrouping these tiny patches can change floating-point rounding.
+    constexpr int kSamplesPerSide = (kWindowSize - 1) / kWindowStep + 1;
+    if constexpr (kSamplesPerSide <= 3) {
+      for (int sample = 0; sample < options.num_samples; ++sample) {
+        const float rand_prob = curand_uniform(&rand_state) - FLT_EPSILON;
 
-      pcc_computer.src_image_idx = -1;
-      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
-        const float prob = sampling_probs[image_idx];
-        if (prob > rand_prob) {
-          pcc_computer.src_image_idx = image_idx;
-          break;
+        pcc_computer.src_image_idx = -1;
+        for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+          const float prob = sampling_probs[image_idx];
+          if (prob > rand_prob) {
+            pcc_computer.src_image_idx = image_idx;
+            break;
+          }
         }
-      }
 
-      if (pcc_computer.src_image_idx == -1) {
-        continue;
-      }
+        if (pcc_computer.src_image_idx == -1) {
+          continue;
+        }
 
-      costs[0] += cost_map.Get(row, col, pcc_computer.src_image_idx);
-      if (kGeomConsistencyTerm) {
-        costs[0] +=
-            options.geom_consistency_regularizer *
-            ComputeGeomConsistencyCost(ref_camera,
-                                       poses_texture,
-                                       src_depth_maps_texture,
-                                       row,
-                                       col,
-                                       depths[0],
-                                       pcc_computer.src_image_idx,
-                                       options.geom_consistency_max_cost);
-      }
-
-      for (int i = 1; i < kNumCosts; ++i) {
-        pcc_computer.depth = depths[i];
-        pcc_computer.normal = normals[i];
-        costs[i] += pcc_computer.Compute();
+        costs[0] += cost_map.Get(row, col, pcc_computer.src_image_idx);
         if (kGeomConsistencyTerm) {
-          costs[i] +=
+          costs[0] +=
               options.geom_consistency_regularizer *
               ComputeGeomConsistencyCost(ref_camera,
                                          poses_texture,
                                          src_depth_maps_texture,
                                          row,
                                          col,
-                                         depths[i],
+                                         depths[0],
                                          pcc_computer.src_image_idx,
                                          options.geom_consistency_max_cost);
+        }
+
+        for (int i = 1; i < kNumCosts; ++i) {
+          pcc_computer.depth = depths[i];
+          pcc_computer.normal = normals[i];
+          costs[i] += pcc_computer.Compute();
+          if (kGeomConsistencyTerm) {
+            costs[i] +=
+                options.geom_consistency_regularizer *
+                ComputeGeomConsistencyCost(ref_camera,
+                                           poses_texture,
+                                           src_depth_maps_texture,
+                                           row,
+                                           col,
+                                           depths[i],
+                                           pcc_computer.src_image_idx,
+                                           options.geom_consistency_max_cost);
+          }
+        }
+      }
+    } else {
+      // Draw with replacement as before, but evaluate each distinct source
+      // only once per batch. Replaying the slots in draw order preserves both
+      // the Monte Carlo multiplicities and the floating-point addition order.
+      constexpr int kBatchSize = 16;
+      const int lane = threadIdx.x;
+      __shared__ int images[kBatchSize][THREADS_PER_BLOCK];
+      __shared__ int slots[kBatchSize][THREADS_PER_BLOCK];
+      __shared__ float photo[kNumCosts][kBatchSize][THREADS_PER_BLOCK];
+      __shared__ float geom[kGeomConsistencyTerm ? 3 : 1][kBatchSize]
+                           [THREADS_PER_BLOCK];
+      for (int remaining = options.num_samples; remaining > 0;) {
+        const int count = min(kBatchSize, remaining);
+        remaining -= count;
+        int num_images = 0;
+        int num_draws = 0;
+        for (int sample = 0; sample < count; ++sample) {
+          const float rand_prob = curand_uniform(&rand_state) - FLT_EPSILON;
+          for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+            if (sampling_probs[image_idx] > rand_prob) {
+              int slot = 0;
+              while (slot < num_images && images[slot][lane] != image_idx) {
+                ++slot;
+              }
+              if (slot == num_images) {
+                images[num_images++][lane] = image_idx;
+              }
+              slots[num_draws++][lane] = slot;
+              break;
+            }
+          }
+        }
+
+        for (int slot = 0; slot < num_images; ++slot) {
+          const int image_idx = images[slot][lane];
+          pcc_computer.src_image_idx = image_idx;
+          photo[0][slot][lane] = cost_map.Get(row, col, image_idx);
+          for (int i = 1; i < kNumCosts; ++i) {
+            pcc_computer.depth = depths[i];
+            pcc_computer.normal = normals[i];
+            photo[i][slot][lane] = pcc_computer.Compute();
+          }
+          if (kGeomConsistencyTerm) {
+            // Geometry depends on depth only. Candidates 3 and 4 reuse
+            // the depths of candidates 0 and 2 respectively.
+            for (int i = 0; i < 3; ++i) {
+              geom[i][slot][lane] =
+                  ComputeGeomConsistencyCost(ref_camera,
+                                             poses_texture,
+                                             src_depth_maps_texture,
+                                             row,
+                                             col,
+                                             depths[i],
+                                             image_idx,
+                                             options.geom_consistency_max_cost);
+            }
+          }
+        }
+
+        for (int sample = 0; sample < num_draws; ++sample) {
+          const int slot = slots[sample][lane];
+#pragma unroll
+          for (int i = 0; i < kNumCosts; ++i) {
+            costs[i] += photo[i][slot][lane];
+            if (kGeomConsistencyTerm) {
+              const int depth_idx = i == 3 ? 0 : (i == 4 ? 2 : i);
+              costs[i] += options.geom_consistency_regularizer *
+                          geom[depth_idx][slot][lane];
+            }
+          }
         }
       }
     }
@@ -1297,7 +1399,7 @@ __global__ void SweepFromTopToBottom(
   }
 
   if (col < cost_map.GetWidth()) {
-    rand_state_map.Set(0, col, rand_state);
+    rand_state_map.Set(rng_row, rng_col, rand_state);
   }
 }
 
@@ -1457,6 +1559,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 
     for (int sweep = 0; sweep < 4; ++sweep) {
       CudaTimer sweep_timer;
+      sweep_options.rotation = rotation_in_half_pi_;
 
       // Expenentially reduce amount of perturbation during the optimization.
       sweep_options.perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
@@ -1892,14 +1995,6 @@ void PatchMatchCuda::Rotate() {
   } else {
     width = ref_height_;
     height = ref_width_;
-  }
-
-  // Rotate random map.
-  {
-    std::unique_ptr<GpuMatPRNG> rotated_rand_state_map(
-        new GpuMatPRNG(width, height));
-    rand_state_map_->Rotate(rotated_rand_state_map.get());
-    rand_state_map_.swap(rotated_rand_state_map);
   }
 
   // Rotate depth map.
