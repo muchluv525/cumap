@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Frozen acceptance thresholds (from cuMAP_Benchmark_Codex_v1.1.md Section 6)
+version: "1.1"
+frozen_before_run: true
+
+t1:
+  rmse_abs_px: 0.01
+  rmse_rel: 0.02
+  cost_rel: 0.02
+  cost_abs: 1.0e-8
+
+reconstruction:
+  min_reg_ratio_vs_u: 0.99
+  min_obs_ratio_vs_u: 0.98
+  min_ref_retention_median: 0.99
+  rmse_abs_px: 0.02
+  rmse_rel: 0.03
+  p95_abs_px: 0.05
+  p95_rel: 0.05
+  point_drop_investigate_ratio: 0.05
+  track_len_drop_investigate_ratio: 0.02
+
+pose_review:
+  center_rmse_over_radius_max: 0.005   # 0.5%
+  rotation_p95_deg_max: 0.5            # 0.5 deg
+
+speed:
+  t3_geomean_min: 1.20
+  t3_per_dataset_max_ratio: 1.05       # D <= 1.05 * U
+  t2_geomean_min: 1.50
+  t1_large_ba_min: 3.00
+  vram_overhead_explain_ratio: 1.25
+
+comparer:
+  t3_max_proj_center_radius_frac: 0.01 # 1% of reference RMS radius
+  min_inlier_observations: 0.3
+  max_reproj_error: 8.0

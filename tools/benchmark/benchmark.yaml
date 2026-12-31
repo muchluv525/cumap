@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# cuMAP Incremental SfM Benchmark Specification (v1.1)
+version: "1.1"
+scope: "incremental_sfm_only"
+excluded: ["global_mapper", "glomap", "mvs", "texturing"]
+
+# Copy to benchmark.local.yaml and edit the example paths before using.
+paths:
+  repo_root: "C:/src/cumap"
+  data_root: "C:/datasets/cuMAP"
+  archives_dir: "C:/datasets/cuMAP/archives"
+  extracted_dir: "C:/datasets/cuMAP/extracted"
+  snapshots_dir: "C:/datasets/cuMAP/snapshots"
+  reuse_official_dir: "C:/src/cumap/work/official"
+  bench_root: "C:/bench/cuMAP"
+  runs_dir: "C:/bench/cuMAP/runs/v1.1"
+  upstream_exe: "C:/bench/cuMAP/bin/upstream/colmap.exe"
+  candidate_exe: "C:/bench/cuMAP/bin/candidate/cumap.exe"
+  seven_zip: "C:/Program Files/7-Zip/7z.exe"
+
+runtime:
+  num_threads: 12
+  seeds: [42, 43, 44, 45, 46]
+  warmup_rounds: 1
+  repeat: 5
+  sample_interval_ms: 200
+  env:
+    OMP_NUM_THREADS: "12"
+    OPENBLAS_NUM_THREADS: "1"
+    PYTHONUTF8: "1"
+    GLOG_logtostderr: "1"
+    GLOG_v: "0"
+  timeout_seconds:
+    feature_extractor: 1800
+    exhaustive_matcher: 14400
+    mapper: 7200
+    bundle_adjuster: 1800
+    model_analyzer: 300
+    model_comparer: 300
+
+matching:
+  matcher: "exhaustive_matcher"
+  camera_model: "SIMPLE_RADIAL"
+  single_camera: true
+  sift_max_image_size: 3200
+  sift_max_num_features: 8192
+
+groups:
+  U:
+    label: "Upstream COLMAP (CUDA frontend + Ceres CPU)"
+    exe_key: "upstream_exe"
+    is_candidate: false
+    extra_args: {}
+  D:
+    label: "cuMAP Candidate (strict ba_local,ba_global,pose)"
+    exe_key: "candidate_exe"
+    is_candidate: true
+    extra_args:
+      mapper: ["--CuMap.mode", "strict", "--CuMap.stages", "ba_local,ba_global,pose"]
+      bundle_adjuster: ["--CuMap.mode", "strict", "--CuMap.stages", "ba_global"]
+      feature_extractor: ["--CuMap.mode", "off"]
+      exhaustive_matcher: ["--CuMap.mode", "off"]
+  O:
+    label: "cuMAP Default / Acceleration Off (CuMap.mode=off)"
+    exe_key: "candidate_exe"
+    is_candidate: true
+    extra_args:
+      mapper: ["--CuMap.mode", "off"]
+      bundle_adjuster: ["--CuMap.mode", "off"]
+      feature_extractor: ["--CuMap.mode", "off"]
+      exhaustive_matcher: ["--CuMap.mode", "off"]
+
+release_base_url: "https://github.com/colmap/colmap/releases/download/3.11.1/"
+
+datasets:
+  - name: "south-building"
+    display: "South Building"
+    expected_images: 128
+    archives: ["south-building.zip"]
+    reuse_prefix: "south-building"
+    t1_perturb_xyz: 0.02
+    t1_perturb_t: 0.01
+    primary_ba_max_iters: 100
+  - name: "gerrard-hall"
+    display: "Gerrard Hall"
+    expected_images: 100
+    archives: ["gerrard-hall.zip"]
+    reuse_prefix: "gerrard-hall"
+    t1_perturb_xyz: 0.02
+    t1_perturb_t: 0.01
+    primary_ba_max_iters: 100
+  - name: "person-hall"
+    display: "Person Hall"
+    expected_images: 330
+    archives: ["person-hall.zip", "person-hall.z01"]
+    reuse_prefix: null
+    t1_perturb_xyz: 0.02
+    t1_perturb_t: 0.01
+    primary_ba_max_iters: 100
+  - name: "graham-hall"
+    display: "Graham Hall"
+    expected_images: 1273
+    archives:
+      - "graham-hall.zip"
+      - "graham-hall.z01"
+      - "graham-hall.z02"
+      - "graham-hall.z03"
+      - "graham-hall.z04"
+      - "graham-hall.z05"
+    reuse_prefix: null
+    t1_perturb_xyz: 0.02
+    t1_perturb_t: 0.01
+    primary_ba_max_iters: 100

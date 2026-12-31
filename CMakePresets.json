@@ -1,0 +1,92 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "cumap-common",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "TESTS_ENABLED": "ON",
+        "GUI_ENABLED": "OFF",
+        "ONNX_ENABLED": "OFF",
+        "DOWNLOAD_ENABLED": "OFF",
+        "CGAL_ENABLED": "OFF",
+        "IPO_ENABLED": "OFF",
+        "CMAKE_CXX_FLAGS": "/bigobj",
+        "CMAKE_POLICY_DEFAULT_CMP0167": "NEW",
+        "MVS_ENABLED": "ON",
+        "VCPKG_MANIFEST_MODE": "OFF",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+      }
+    },
+    {
+      "name": "win-cpu",
+      "inherits": "cumap-common",
+      "cacheVariables": {
+        "CUDA_ENABLED": "OFF",
+        "CUNLS_ENABLED": "OFF"
+      }
+    },
+    {
+      "name": "win-cuda",
+      "inherits": "cumap-common",
+      "cacheVariables": {
+        "CUDA_ENABLED": "ON",
+        "CUNLS_ENABLED": "OFF",
+        "CUDAToolkit_ROOT": "$env{CUDA_PATH}",
+        "CMAKE_CUDA_COMPILER": "$env{CUDA_PATH}/bin/nvcc.exe",
+        "CMAKE_CUDA_ARCHITECTURES": "89"
+      }
+    },
+    {
+      "name": "win-cunls",
+      "inherits": "win-cuda",
+      "cacheVariables": {
+        "CUNLS_ENABLED": "ON",
+        "cunls_DIR": "$env{CUNLS_ROOT}/lib/cmake/cunls"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-cpu",
+      "configurePreset": "win-cpu",
+      "jobs": 12
+    },
+    {
+      "name": "win-cuda",
+      "configurePreset": "win-cuda",
+      "jobs": 12
+    },
+    {
+      "name": "win-cunls",
+      "configurePreset": "win-cunls",
+      "jobs": 12
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-cpu",
+      "configurePreset": "win-cpu",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "win-cuda",
+      "configurePreset": "win-cuda",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "win-cunls",
+      "configurePreset": "win-cunls",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="296" viewBox="0 0 1120 296" role="img" aria-labelledby="title description">
+  <title id="title">相对 COLMAP 的加速比</title>
+  <desc id="description">T3 2.854×, T2 5.573×, T1 7.509×. South Building, Gerrard Hall and Person Hall.</desc>
+  <rect width="1120" height="296" rx="14" fill="#fafbfc"/>
+  <g font-family="Segoe UI, Microsoft YaHei UI, Arial, sans-serif" font-size="19" fill="#344055">
+    <text x="31" y="42" font-weight="700" font-size="23">相对 COLMAP 的加速比</text>
+    <text x="1086" y="41" fill="#58657a" text-anchor="end" font-size="17">三个场景的几何平均值   ·   每组五轮</text>
+    <path d="M30 63H1090" stroke="#e0e5ec"/>
+    <path d="M382 86V245" stroke="#e1e6ed"/>
+    <text x="382" y="271" fill="#5b677d" font-size="16" text-anchor="middle">0×</text>
+    <path d="M459 86V245" stroke="#8795a7" stroke-width="2"/>
+    <text x="459" y="271" fill="#5b677d" font-size="16" text-anchor="middle">1×</text>
+    <path d="M536 86V245" stroke="#e1e6ed"/>
+    <text x="536" y="271" fill="#5b677d" font-size="16" text-anchor="middle">2×</text>
+    <path d="M613 86V245" stroke="#e1e6ed"/>
+    <text x="613" y="271" fill="#5b677d" font-size="16" text-anchor="middle">3×</text>
+    <path d="M690 86V245" stroke="#e1e6ed"/>
+    <text x="690" y="271" fill="#5b677d" font-size="16" text-anchor="middle">4×</text>
+    <path d="M767 86V245" stroke="#e1e6ed"/>
+    <text x="767" y="271" fill="#5b677d" font-size="16" text-anchor="middle">5×</text>
+    <path d="M844 86V245" stroke="#e1e6ed"/>
+    <text x="844" y="271" fill="#5b677d" font-size="16" text-anchor="middle">6×</text>
+    <path d="M921 86V245" stroke="#e1e6ed"/>
+    <text x="921" y="271" fill="#5b677d" font-size="16" text-anchor="middle">7×</text>
+    <path d="M998 86V245" stroke="#e1e6ed"/>
+    <text x="998" y="271" fill="#5b677d" font-size="16" text-anchor="middle">8×</text>
+    <text x="32" y="116" font-weight="700" fill="#c52139">T3</text>
+    <text x="77" y="116">端到端稀疏重建</text>
+    <rect x="382" y="96" width="219.76" height="26" fill="#d5213b" rx="4"/>
+    <text x="614.76" y="116" fill="#22304a" font-size="20" font-weight="700">2.854×</text>
+    <text x="32" y="172" font-weight="700" fill="#c52139">T2</text>
+    <text x="77" y="172">固定数据库建图</text>
+    <rect x="382" y="152" width="429.12" height="26" fill="#e74458" rx="4"/>
+    <text x="824.12" y="172" fill="#22304a" font-size="20" font-weight="700">5.573×</text>
+    <text x="32" y="228" font-weight="700" fill="#c52139">T1</text>
+    <text x="77" y="228">独立光束法平差</text>
+    <rect x="382" y="208" width="578.19" height="26" fill="#f0707c" rx="4"/>
+    <text x="973.19" y="228" fill="#22304a" font-size="20" font-weight="700">7.509×</text>
+    <path d="M459 86V245" stroke="#fff" stroke-width="2" stroke-opacity=".65" stroke-dasharray="3 4"/>
+  </g>
+</svg>

@@ -1,0 +1,133 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6beff11..79cd0f7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,16 @@ project(cunls VERSION 0.4.5 LANGUAGES CXX CUDA)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
++if(WIN32)
++  set(CMAKE_CUDA_STANDARD 17)
++  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
++  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
++  option(BUILD_SHARED_LIBS "Build shared library (OFF for static)" OFF)
++  option(CUNLS_ENABLE_CUDSS "Enable the POSIX cuDSS loader" OFF)
++  if(CUNLS_ENABLE_CUDSS)
++    message(FATAL_ERROR "The cuDSS loader requires dlopen. Configure Windows with -DCUNLS_ENABLE_CUDSS=OFF.")
++  endif()
++endif()
+ option(BUILD_TESTING "Build the GoogleTest suite (nls_tests)" OFF)
+ option(BUILD_SHARED_LIBS "Build shared library (OFF for static)" ON)
+ 
+@@ -26,10 +36,19 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+ 
+ # Warnings for cuNLS's own targets (library, tests, bindings), not for the fetched dependencies.
+ # nvcc reports its own warnings by default and passes -Wall -Wextra to the host compiler.
+-set(CUNLS_WARNING_OPTIONS
+-  $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+-  $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+-  $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
++if(MSVC)
++  set(CUNLS_WARNING_OPTIONS
++    $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
++    $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
++    $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
++    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj,/Zc:__cplusplus>)
++  add_compile_definitions(NOMINMAX _USE_MATH_DEFINES)
++else()
++  set(CUNLS_WARNING_OPTIONS
++    $<$<COMPILE_LANGUAGE:CXX>:-Wall>
++    $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
++    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
++endif()
+ 
+ find_package(CUDAToolkit REQUIRED)
+ 
+@@ -189,6 +208,9 @@ option(CUNLS_BUILD_NUMERIC_DIFF_E2E_PERF_TEST
+   OFF)
+ 
+ if(BUILD_TESTING)
++  if(MSVC)
++    set(gtest_force_shared_crt ON CACHE BOOL "Use the DLL CRT with cuNLS" FORCE)
++  endif()
+   FetchContent_Declare(
+     googletest
+     URL https://github.com/google/googletest/archive/03597a01ee50ed33e9dfd640b249b4be3799d395.zip
+diff --git a/cmake/BundleStaticDeps.cmake b/cmake/BundleStaticDeps.cmake
+index 831858b..2767b56 100644
+--- a/cmake/BundleStaticDeps.cmake
++++ b/cmake/BundleStaticDeps.cmake
+@@ -8,6 +8,20 @@
+ # static archive (.a).  The merge is performed as a POST_BUILD step using
+ # an ar MRI script.
+ function(bundle_static_dependencies target)
++  if(MSVC)
++    # lib.exe consumes COFF libraries directly. Keep the input archive intact until
++    # the merge succeeds, and let CMake select the active configuration.
++    set(inputs "$<TARGET_FILE:${target}>")
++    foreach(dep IN LISTS ARGN)
++      list(APPEND inputs "$<TARGET_FILE:${dep}>")
++    endforeach()
++    set(merged "$<TARGET_FILE_DIR:${target}>/${target}_merged.lib")
++    add_custom_command(TARGET ${target} POST_BUILD
++      COMMAND "${CMAKE_AR}" /NOLOGO "/OUT:${merged}" ${inputs}
++      COMMAND "${CMAKE_COMMAND}" -E rename "${merged}" "$<TARGET_FILE:${target}>"
++      VERBATIM)
++    return()
++  endif()
+   set(mri_file  "${CMAKE_BINARY_DIR}/merge_${target}.mri")
+   set(merged_file "${CMAKE_BINARY_DIR}/lib${target}_merged.a")
+ 
+diff --git a/cunls/linear_solver/block_tridiagonal_solver.cu b/cunls/linear_solver/block_tridiagonal_solver.cu
+index 0629770..1983437 100644
+--- a/cunls/linear_solver/block_tridiagonal_solver.cu
++++ b/cunls/linear_solver/block_tridiagonal_solver.cu
+@@ -399,8 +399,10 @@ constexpr std::array<SolveKernelPtr, sizeof...(Ms)> MakeSolveKernelTable(
+   return {&block_tridiagonal_solve_kernel<Ms + 1>...};
+ }
+ 
++// NVCC with MSVC cannot convert CUDA kernel addresses to host function pointers
++// in a constant expression. Keep these three dispatch tables immutable.
+ /// block_tridiagonal_solve_kernel<M> for M = 1..32, indexed by M - 1.
+-constexpr auto kSolveKernels = MakeSolveKernelTable(std::make_integer_sequence<int, 32>{});
++const auto kSolveKernels = MakeSolveKernelTable(std::make_integer_sequence<int, 32>{});
+ 
+ template <int... Ms>
+ constexpr std::array<KernelPtr, sizeof...(Ms)> MakeKernelTable(std::integer_sequence<int, Ms...>) {
+@@ -421,10 +423,10 @@ constexpr std::array<int, sizeof...(Ms)> MakeWarpsTable(std::integer_sequence<in
+ /// MaxWarpsPerBlock<M>() for M = 1..32, indexed by M - 1.
+ constexpr auto kWarpsPerBlock = MakeWarpsTable(std::make_integer_sequence<int, 32>{});
+ /// block_tridiagonal_kernel<M, MaxWarpsPerBlock<M>()> for M = 1..32, indexed by M - 1.
+-constexpr auto kPackedKernels = MakePackedKernelTable(std::make_integer_sequence<int, 32>{});
++const auto kPackedKernels = MakePackedKernelTable(std::make_integer_sequence<int, 32>{});
+ 
+ /// block_tridiagonal_kernel<M, 1> for M = 1..32, indexed by M - 1.
+-constexpr auto kKernels = MakeKernelTable(std::make_integer_sequence<int, 32>{});
++const auto kKernels = MakeKernelTable(std::make_integer_sequence<int, 32>{});
+ 
+ template <typename T>
+ std::vector<T> Download(const T *device, size_t n) {
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 429f6b5..dcacb8a 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -21,7 +21,18 @@ set(CUNLS_INCLUDE_DIR "${CUNLS_INSTALL_DIR}/include")
+ set(CUNLS_LIBRARY_DIR "${CUNLS_INSTALL_DIR}/lib")
+ 
+ find_package(CUDAToolkit REQUIRED)
+-find_library(CUNLS_LIBRARY cunls PATHS "${CUNLS_LIBRARY_DIR}" REQUIRED NO_DEFAULT_PATH)
++if(MSVC)
++  # The installed target also links the CUDA math libraries needed by the static build.
++  find_package(cunls CONFIG REQUIRED PATHS "${CUNLS_INSTALL_DIR}" NO_DEFAULT_PATH)
++  set(CUNLS_LIBRARY cunls::cunls)
++  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
++  add_compile_definitions(NOMINMAX _USE_MATH_DEFINES)
++  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>
++                      $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
++                      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/bigobj,/Zc:__cplusplus>)
++else()
++  find_library(CUNLS_LIBRARY cunls PATHS "${CUNLS_LIBRARY_DIR}" REQUIRED NO_DEFAULT_PATH)
++endif()
+ 
+ function(add_cunls_example target source_file)
+   add_executable(${target} ${source_file})

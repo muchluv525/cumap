@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "colmap/sfm/observation_manager.h"
+
+#include "colmap/estimators/alignment.h"
+#include "colmap/geometry/triangulation.h"
+#include "colmap/math/math.h"
+#include "colmap/scene/camera.h"
+#include "colmap/scene/projection.h"
+#include "colmap/util/hash_containers.h"
+#include "colmap/util/logging.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace colmap {
+
+bool MergeAndFilterReconstructions(const double max_reproj_error,
+                                   const Reconstruction& src_reconstruction,
+                                   Reconstruction& tgt_reconstruction) {
+  if (!MergeReconstructions(
+          max_reproj_error, src_reconstruction, tgt_reconstruction)) {
+    return false;
+  }
+  ObservationManager(tgt_reconstruction)
+      .FilterAllPoints3D(max_reproj_error, /*min_tri_angle=*/0);
+  return true;
+}
+
+ObservationManager::ObservationManager(
+    class Reconstruction& reconstruction,
+    std::shared_ptr<const CorrespondenceGraph> correspondence_graph)
+    : reconstruction_(reconstruction),
+      correspondence_graph_(std::move(correspondence_graph)) {
+  // Add image pairs.
+  if (correspondence_graph_) {
+    image_pair_stats_.reserve(correspondence_graph_->NumImagePairs());
+    for (const auto& [pair_id, num_matches] :
+         correspondence_graph_->NumMatchesBetweenAllImages()) {
+      ImagePairStat image_pair_stat;
+      image_pair_stat.num_total_corrs = num_matches;
+      image_pair_stats_.emplace(pair_id, image_pair_stat);
+    }
+  }
+
+  // Add image stats.
+  image_stats_.reserve(reconstruction_.NumImages());
+  for (const auto& [image_id, image] : reconstruction_.Images()) {
+    image_stats_.emplace(image_id, InitImageStat(image_id, image));
+  }
+
+  // If an existing model was loaded from disk and there were already images
+  // registered previously, we need to initialize the observation bookkeeping.
+  const auto& reg_frame_ids = reconstruction_.RegFrameIds();
+  reg_frame_ids_.insert(reg_frame_ids.begin(), reg_frame_ids.end());
+  for (const image_t image_id : reconstruction_.RegImageIds()) {
+    const Image& image = reconstruction_.Image(image_id);
+    for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
+         ++point2D_idx) {
+      if (image.Point2D(point2D_idx).HasPoint3D()) {
+        SetObservationAsTriangulated(
+            image_id, point2D_idx, /*is_continued_point3D=*/false);
+      }
+      if (correspondence_graph_) {
+        const auto corr_range =
+            correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
+        for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
+          image_stats_[corr->image_id].num_visible_correspondences += 1;
+        }
+      }
+    }
+  }
+}
+
+void ObservationManager::AddImage(const image_t image_id) {
+  THROW_CHECK(image_stats_.find(image_id) == image_stats_.end())
+      << "Image " << image_id << " already exists in the ObservationManager";
+  THROW_CHECK(reconstruction_.ExistsImage(image_id))
+      << "Image " << image_id << " must be added to the Reconstruction first";
+  if (correspondence_graph_) {
+    THROW_CHECK(correspondence_graph_->ExistsImage(image_id))
+        << "Image " << image_id
+        << " must be added to the CorrespondenceGraph first";
+  }
+  const Image& image = reconstruction_.Image(image_id);
+  auto& stats = image_stats_.emplace(image_id, InitImageStat(image_id, image))
+                    .first->second;
+  if (!correspondence_graph_) {
+    return;
+  }
+
+  // Collect neighbor images and catch up visibility from already-registered
+  // neighbors (both correspondences and already-triangulated 3D points).
+  const auto& images = reconstruction_.Images();
+  FlatHashSet<image_t> neighbors;
+  for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
+       ++point2D_idx) {
+    const auto range =
+        correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
+    for (const auto* corr = range.beg; corr < range.end; ++corr) {
+      const auto image_it = images.find(corr->image_id);
+      if (image_it == images.end()) {
+        continue;
+      }
+      neighbors.insert(corr->image_id);
+      const Image& neighbor = image_it->second;
+      if (reg_frame_ids_.contains(neighbor.FrameId())) {
+        ++stats.num_visible_correspondences;
+        if (neighbor.Point2D(corr->point2D_idx).HasPoint3D()) {
+          IncrementCorrespondenceHasPoint3D(image_id, point2D_idx);
+        }
+      }
+    }
+  }
+
+  for (const image_t neighbor_id : neighbors) {
+    const auto it = image_stats_.find(neighbor_id);
+    if (it == image_stats_.end()) {
+      continue;
+    }
+    const image_pair_t pair_id = ImagePairToPairId(image_id, neighbor_id);
+    ImagePairStat pair_stats;
+    pair_stats.num_total_corrs =
+        correspondence_graph_->NumMatchesBetweenImages(image_id, neighbor_id);
+    image_pair_stats_.try_emplace(pair_id, pair_stats);
+    auto& neighbor_stats = it->second;
+    neighbor_stats.num_observations =
+        correspondence_graph_->NumObservationsForImage(neighbor_id);
+    neighbor_stats.num_correspondences =
+        correspondence_graph_->NumCorrespondencesForImage(neighbor_id);
+  }
+}
+
+ObservationManager::ImageStat ObservationManager::InitImageStat(
+    const image_t image_id, const Image& image) const {
+  const Camera& camera = *image.CameraPtr();
+  ImageStat image_stat;
+  image_stat.point3D_visibility_pyramid = VisibilityPyramid(
+      kNumPoint3DVisibilityPyramidLevels, camera.width, camera.height);
+  image_stat.num_visible_correspondences = 0;
+  image_stat.num_correspondences_have_point3D.resize(image.NumPoints2D(), 0);
+  image_stat.num_visible_points3D = 0;
+  if (correspondence_graph_ && correspondence_graph_->ExistsImage(image_id)) {
+    image_stat.num_observations =
+        correspondence_graph_->NumObservationsForImage(image_id);
+    image_stat.num_correspondences =
+        correspondence_graph_->NumCorrespondencesForImage(image_id);
+  }
+  return image_stat;
+}
+
+void ObservationManager::IncrementCorrespondenceHasPoint3D(
+    const image_t image_id, const point2D_t point2D_idx) {
+  const Image& image = reconstruction_.Image(image_id);
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  ImageStat& stats = image_stats_.at(image_id);
+
+  stats.num_correspondences_have_point3D[point2D_idx] += 1;
+  if (stats.num_correspondences_have_point3D[point2D_idx] == 1) {
+    stats.num_visible_points3D += 1;
+    stats.point3D_visibility_pyramid.SetPoint(point2D.xy(0), point2D.xy(1));
+  }
+
+  THROW_CHECK_LE(stats.num_visible_points3D, stats.num_observations);
+}
+
+void ObservationManager::DecrementCorrespondenceHasPoint3D(
+    const image_t image_id, const point2D_t point2D_idx) {
+  const Image& image = reconstruction_.Image(image_id);
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  ImageStat& stats = image_stats_.at(image_id);
+
+  THROW_CHECK_GT(stats.num_correspondences_have_point3D[point2D_idx], 0)
+      << "Correspondence counter underflow for image " << image_id
+      << " point2D " << point2D_idx;
+  stats.num_correspondences_have_point3D[point2D_idx] -= 1;
+  if (stats.num_correspondences_have_point3D[point2D_idx] == 0) {
+    stats.num_visible_points3D -= 1;
+    stats.point3D_visibility_pyramid.ResetPoint(point2D.xy(0), point2D.xy(1));
+  }
+
+  THROW_CHECK_LE(stats.num_visible_points3D, stats.num_observations);
+}
+
+void ObservationManager::SetObservationAsTriangulated(
+    const image_t image_id,
+    const point2D_t point2D_idx,
+    const bool is_continued_point3D) {
+  if (correspondence_graph_ == nullptr) {
+    return;
+  }
+  const Image& image = reconstruction_.Image(image_id);
+  THROW_CHECK(image.HasPose());
+
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  THROW_CHECK(point2D.HasPoint3D());
+
+  const auto corr_range =
+      correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
+  for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
+    Image& corr_image = reconstruction_.Image(corr->image_id);
+    const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
+    IncrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
+    // Update number of shared 3D points between image pairs and make sure to
+    // only count the correspondences once (not twice forward and backward).
+    if (point2D.point3D_id == corr_point2D.point3D_id &&
+        (is_continued_point3D || image_id < corr->image_id)) {
+      const image_pair_t pair_id = ImagePairToPairId(image_id, corr->image_id);
+      auto& stats = image_pair_stats_[pair_id];
+      stats.num_tri_corrs += 1;
+      THROW_CHECK_LE(stats.num_tri_corrs, stats.num_total_corrs)
+          << "The correspondence graph must not contain duplicate matches: "
+          << corr->image_id << " " << corr->point2D_idx;
+    }
+  }
+}
+
+void ObservationManager::ResetTriObservations(const image_t image_id,
+                                              const point2D_t point2D_idx,
+                                              const bool is_deleted_point3D) {
+  if (correspondence_graph_ == nullptr) {
+    return;
+  }
+  const Image& image = reconstruction_.Image(image_id);
+  THROW_CHECK(image.HasPose());
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  THROW_CHECK(point2D.HasPoint3D());
+
+  const auto corr_range =
+      correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
+  for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
+    Image& corr_image = reconstruction_.Image(corr->image_id);
+    const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
+    DecrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
+    // Update number of shared 3D points between image pairs and make sure to
+    // only count the correspondences once (not twice forward and backward).
+    if (point2D.point3D_id == corr_point2D.point3D_id &&
+        (!is_deleted_point3D || image_id < corr->image_id)) {
+      const image_pair_t pair_id = ImagePairToPairId(image_id, corr->image_id);
+      THROW_CHECK_GT(image_pair_stats_[pair_id].num_tri_corrs, 0)
+          << "The scene graph must not contain duplicate matches";
+      image_pair_stats_[pair_id].num_tri_corrs -= 1;
+    }
+  }
+}
+
+point3D_t ObservationManager::AddPoint3D(const Eigen::Vector3d& xyz,
+                                         const Track& track,
+                                         const Eigen::Vector3ub& color) {
+  const point3D_t point3D_id = reconstruction_.AddPoint3D(xyz, track, color);
+
+  for (const auto& track_el : track.Elements()) {
+    SetObservationAsTriangulated(track_el.image_id,
+                                 track_el.point2D_idx,
+                                 /*is_continued_point3D=*/false);
+  }
+
+  return point3D_id;
+}
+
+void ObservationManager::AddObservation(const point3D_t point3D_id,
+                                        const TrackElement& track_el) {
+  reconstruction_.AddObservation(point3D_id, track_el);
+  SetObservationAsTriangulated(
+      track_el.image_id, track_el.point2D_idx, /*is_continued_point3D=*/true);
+}
+
+void ObservationManager::DeletePoint3D(const point3D_t point3D_id) {
+  // Note: Do not change order of these instructions, especially with respect to
+  // `ObservationManager::ResetTriObservations`
+  const Track& track = reconstruction_.Point3D(point3D_id).track;
+  for (const auto& track_el : track.Elements()) {
+    ResetTriObservations(
+        track_el.image_id, track_el.point2D_idx, /*is_deleted_point3D=*/true);
+  }
+
+  reconstruction_.DeletePoint3D(point3D_id);
+}
+
+void ObservationManager::DeleteObservation(const image_t image_id,
+                                           const point2D_t point2D_idx) {
+  // Note: Do not change order of these instructions, especially with respect to
+  // `ObservationManager::ResetTriObservations`
+  Image& image = reconstruction_.Image(image_id);
+  const point3D_t point3D_id = image.Point2D(point2D_idx).point3D_id;
+  struct Point3D& point3D = reconstruction_.Point3D(point3D_id);
+
+  if (point3D.track.Length() <= 2) {
+    DeletePoint3D(point3D_id);
+    return;
+  }
+
+  ResetTriObservations(image_id, point2D_idx, /*is_deleted_point3D=*/false);
+  reconstruction_.DeleteObservation(image_id, point2D_idx);
+}
+
+point3D_t ObservationManager::MergePoints3D(const point3D_t point3D_id1,
+                                            const point3D_t point3D_id2) {
+  const Track& track1 = reconstruction_.Point3D(point3D_id1).track;
+  for (const auto& track_el : track1.Elements()) {
+    ResetTriObservations(
+        track_el.image_id, track_el.point2D_idx, /*is_deleted_point3D=*/true);
+  }
+  const Track& track2 = reconstruction_.Point3D(point3D_id2).track;
+  for (const auto& track_el : track2.Elements()) {
+    ResetTriObservations(
+        track_el.image_id, track_el.point2D_idx, /*is_deleted_point3D=*/true);
+  }
+
+  const point3D_t merged_point3D_id =
+      reconstruction_.MergePoints3D(point3D_id1, point3D_id2);
+
+  const Track track = reconstruction_.Point3D(merged_point3D_id).track;
+  for (const auto& track_el : track.Elements()) {
+    SetObservationAsTriangulated(track_el.image_id,
+                                 track_el.point2D_idx,
+                                 /*is_continued_point3D=*/false);
+  }
+  return merged_point3D_id;
+}
+
+size_t ObservationManager::FilterPoints3D(
+    const double max_reproj_error,
+    const double min_tri_angle,
+    const FlatHashSet<point3D_t>& point3D_ids) {
+  size_t num_filtered_observations = 0;
+  num_filtered_observations +=
+      FilterPoints3DWithLargeReprojectionError(max_reproj_error, point3D_ids);
+  num_filtered_observations +=
+      FilterPoints3DWithSmallTriangulationAngle(min_tri_angle, point3D_ids);
+  return num_filtered_observations;
+}
+
+size_t ObservationManager::FilterPoints3DInImages(
+    const double max_reproj_error,
+    const double min_tri_angle,
+    const FlatHashSet<image_t>& image_ids) {
+  FlatHashSet<point3D_t> point3D_ids;
+  for (const image_t image_id : image_ids) {
+    const Image& image = reconstruction_.Image(image_id);
+    for (const Point2D& point2D : image.Points2D()) {
+      if (point2D.HasPoint3D()) {
+        point3D_ids.insert(point2D.point3D_id);
+      }
+    }
+  }
+  return FilterPoints3D(max_reproj_error, min_tri_angle, point3D_ids);
+}
+
+size_t ObservationManager::FilterAllPoints3D(const double max_reproj_error,
+                                             const double min_tri_angle) {
+  // Important: First filter observations and points with large reprojection
+  // error, so that observations with large reprojection error do not make
+  // a point stable through a large triangulation angle.
+  const FlatHashSet<point3D_t> point3D_ids = reconstruction_.Point3DIds();
+  size_t num_filtered_observations = 0;
+  num_filtered_observations +=
+      FilterPoints3DWithLargeReprojectionError(max_reproj_error, point3D_ids);
+  num_filtered_observations +=
+      FilterPoints3DWithSmallTriangulationAngle(min_tri_angle, point3D_ids);
+  return num_filtered_observations;
+}
+
+size_t ObservationManager::FilterPoints3DWithShortTracks(
+    const size_t min_track_length) {
+  size_t num_filtered_observations = 0;
+  const FlatHashSet<point3D_t> point3D_ids = reconstruction_.Point3DIds();
+  for (const point3D_t point3D_id : point3D_ids) {
+    const struct Point3D& point3D = reconstruction_.Point3D(point3D_id);
+    if (point3D.track.Length() < min_track_length) {
+      num_filtered_observations += point3D.track.Length();
+      DeletePoint3D(point3D_id);
+    }
+  }
+  return num_filtered_observations;
+}
+
+size_t ObservationManager::FilterObservationsWithNegativeDepth() {
+  size_t num_filtered = 0;
+  for (const frame_t frame_id : reconstruction_.RegFrameIds()) {
+    for (const data_t& data_id : reconstruction_.Frame(frame_id).ImageIds()) {
+      const Image& image = reconstruction_.Image(data_id.id);
+      if (image.CameraPtr()->IsSpherical()) {
+        continue;
+      }
+      const Eigen::Matrix3x4d cam_from_world = image.CamFromWorld().ToMatrix();
+      for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
+           ++point2D_idx) {
+        const Point2D& point2D = image.Point2D(point2D_idx);
+        if (point2D.HasPoint3D()) {
+          const struct Point3D& point3D =
+              reconstruction_.Point3D(point2D.point3D_id);
+          if (!HasPointPositiveDepth(cam_from_world, point3D.xyz)) {
+            DeleteObservation(data_id.id, point2D_idx);
+            num_filtered += 1;
+          }
+        }
+      }
+    }
+  }
+  return num_filtered;
+}
+
+std::vector<point3D_t>
+ObservationManager::FindPoints3DWithSmallTriangulationAngle(
+    const double min_tri_angle,
+    const FlatHashSet<point3D_t>& point3D_ids) const {
+  // Minimum triangulation angle in radians.
+  const double min_tri_angle_rad = DegToRad(min_tri_angle);
+
+  // Cache for image projection centers.
+  FlatHashMap<image_t, Eigen::Vector3d> proj_centers;
+  std::vector<point3D_t> small_angle_point3D_ids;
+
+  for (const point3D_t point3D_id : point3D_ids) {
+    if (!reconstruction_.ExistsPoint3D(point3D_id)) {
+      continue;
+    }
+    if (!HasPoint3DSufficientTriangulationAngle(
+            point3D_id, min_tri_angle_rad, proj_centers)) {
+      small_angle_point3D_ids.push_back(point3D_id);
+    }
+  }
+
+  return small_angle_point3D_ids;
+}
+
+size_t ObservationManager::FilterPoints3DWithSmallTriangulationAngle(
+    const double min_tri_angle, const FlatHashSet<point3D_t>& point3D_ids) {
+  const double min_tri_angle_rad = DegToRad(min_tri_angle);
+
+#ifdef _OPENMP
+  if (point3D_ids.size() >= 1024) {
+    std::vector<point3D_t> ids;
+    ids.reserve(point3D_ids.size());
+    for (const point3D_t pid : point3D_ids) {
+      if (reconstruction_.ExistsPoint3D(pid)) {
+        ids.push_back(pid);
+      }
+    }
+    FlatHashMap<image_t, Eigen::Vector3d> proj_centers;
+    proj_centers.reserve(reconstruction_.NumRegImages() * 2);
+    for (const frame_t fid : reconstruction_.RegFrameIds()) {
+      for (const data_t& did : reconstruction_.Frame(fid).ImageIds()) {
+        proj_centers.emplace(did.id,
+                             reconstruction_.Image(did.id).ProjectionCenter());
+      }
+    }
+    std::vector<uint8_t> should_delete(ids.size(), 0);
+    const int n = static_cast<int>(ids.size());
+    const int num_threads = std::max(1, std::min(4, omp_get_max_threads()));
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads)
+    for (int idx = 0; idx < n; ++idx) {
+      const struct Point3D& point3D =
+          reconstruction_.Point3D(ids[static_cast<size_t>(idx)]);
+      bool sufficient = false;
+      const size_t tlen = point3D.track.Length();
+      for (size_t i1 = 0; i1 < tlen && !sufficient; ++i1) {
+        const Eigen::Vector3d& pc1 =
+            proj_centers.at(point3D.track.Element(i1).image_id);
+        for (size_t i2 = 0; i2 < i1; ++i2) {
+          const Eigen::Vector3d& pc2 =
+              proj_centers.at(point3D.track.Element(i2).image_id);
+          if (CalculateTriangulationAngle(pc1, pc2, point3D.xyz) >=
+              min_tri_angle_rad) {
+            sufficient = true;
+            break;
+          }
+        }
+      }
+      if (!sufficient) {
+        should_delete[static_cast<size_t>(idx)] = 1;
+      }
+    }
+    size_t num_filtered_observations = 0;
+    for (size_t idx = 0; idx < ids.size(); ++idx) {
+      if (should_delete[idx] && reconstruction_.ExistsPoint3D(ids[idx])) {
+        num_filtered_observations +=
+            reconstruction_.Point3D(ids[idx]).track.Length();
+        DeletePoint3D(ids[idx]);
+      }
+    }
+    return num_filtered_observations;
+  }
+#endif
+
+  FlatHashMap<image_t, Eigen::Vector3d> proj_centers;
+
+  size_t num_filtered_observations = 0;
+  for (const point3D_t point3D_id : point3D_ids) {
+    if (!reconstruction_.ExistsPoint3D(point3D_id) ||
+        HasPoint3DSufficientTriangulationAngle(
+            point3D_id, min_tri_angle_rad, proj_centers)) {
+      continue;
+    }
+    num_filtered_observations +=
+        reconstruction_.Point3D(point3D_id).track.Length();
+    DeletePoint3D(point3D_id);
+  }
+  return num_filtered_observations;
+}
+
+bool ObservationManager::HasPoint3DSufficientTriangulationAngle(
+    const point3D_t point3D_id,
+    const double min_tri_angle_rad,
+    FlatHashMap<image_t, Eigen::Vector3d>& proj_centers) const {
+  const struct Point3D& point3D = reconstruction_.Point3D(point3D_id);
+
+  // Calculate triangulation angle for all pairwise combinations of image
+  // poses in the track.
+  for (size_t i1 = 0; i1 < point3D.track.Length(); ++i1) {
+    const image_t image_id1 = point3D.track.Element(i1).image_id;
+
+    Eigen::Vector3d proj_center1;
+    if (proj_centers.count(image_id1) == 0) {
+      const Image& image1 = reconstruction_.Image(image_id1);
+      proj_center1 = image1.ProjectionCenter();
+      proj_centers.emplace(image_id1, proj_center1);
+    } else {
+      proj_center1 = proj_centers.at(image_id1);
+    }
+
+    for (size_t i2 = 0; i2 < i1; ++i2) {
+      const image_t image_id2 = point3D.track.Element(i2).image_id;
+      const Eigen::Vector3d& proj_center2 = proj_centers.at(image_id2);
+
+      const double tri_angle =
+          CalculateTriangulationAngle(proj_center1, proj_center2, point3D.xyz);
+      if (tri_angle >= min_tri_angle_rad) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+size_t ObservationManager::FilterPoints3DWithLargeReprojectionError(
+    const double max_error,
+    const FlatHashSet<point3D_t>& point3D_ids,
+    const ReprojectionErrorType error_type) {
+#ifdef _OPENMP
+  if (point3D_ids.size() >= 1024) {
+    std::vector<point3D_t> ids;
+    ids.reserve(point3D_ids.size());
+    for (const point3D_t pid : point3D_ids) {
+      if (reconstruction_.ExistsPoint3D(pid)) {
+        ids.push_back(pid);
+      }
+    }
+    FlatHashMap<image_t, Rigid3d> cached_poses;
+    cached_poses.reserve(reconstruction_.NumRegImages() * 2);
+    for (const frame_t fid : reconstruction_.RegFrameIds()) {
+      for (const data_t& did : reconstruction_.Frame(fid).ImageIds()) {
+        cached_poses.emplace(did.id,
+                             reconstruction_.Image(did.id).CamFromWorld());
+      }
+    }
+
+    struct FilterAction {
+      point3D_t point3D_id = kInvalidPoint3DId;
+      bool delete_point = false;
+      double new_error = 0.0;
+      std::vector<TrackElement> dels;
+    };
+    const int n = static_cast<int>(ids.size());
+    const int num_threads = std::max(1, std::min(4, omp_get_max_threads()));
+    std::vector<FilterAction> actions(static_cast<size_t>(n));
+
+#pragma omp parallel for schedule(dynamic, 256) num_threads(num_threads)
+    for (int idx = 0; idx < n; ++idx) {
+      const point3D_t point3D_id = ids[static_cast<size_t>(idx)];
+      const struct Point3D& point3D = reconstruction_.Point3D(point3D_id);
+      FilterAction& act = actions[static_cast<size_t>(idx)];
+      act.point3D_id = point3D_id;
+      const size_t tlen = point3D.track.Length();
+      if (tlen < 2) {
+        act.delete_point = true;
+        continue;
+      }
+      double error_sum = 0.0;
+      for (const auto& track_el : point3D.track.Elements()) {
+        const Image& image = reconstruction_.Image(track_el.image_id);
+        const Camera& camera = *image.CameraPtr();
+        const Point2D& point2D = image.Point2D(track_el.point2D_idx);
+        const Rigid3d& cam_from_world = cached_poses.at(track_el.image_id);
+        double observation_error = 0.0;
+        switch (error_type) {
+          case ReprojectionErrorType::PIXEL:
+            observation_error = std::sqrt(CalculateSquaredReprojectionError(
+                point2D.xy, point3D.xyz, cam_from_world, camera));
+            break;
+          case ReprojectionErrorType::NORMALIZED: {
+            const Eigen::Vector3d point3D_in_cam = cam_from_world * point3D.xyz;
+            if (camera.IsPerspective()) {
+              constexpr double kMinDepth = 1e-12;
+              const std::optional<Eigen::Vector2d> cam_point =
+                  camera.CamFromImg(point2D.xy);
+              observation_error =
+                  (point3D_in_cam.z() >= kMinDepth && cam_point.has_value())
+                      ? (point3D_in_cam.hnormalized().head<2>() - *cam_point)
+                            .norm()
+                      : std::numeric_limits<double>::infinity();
+            } else {
+              const std::optional<Eigen::Vector3d> cam_ray =
+                  camera.CamRayFromImg(point2D.xy);
+              observation_error =
+                  cam_ray.has_value()
+                      ? (point3D_in_cam.normalized() - *cam_ray).norm()
+                      : std::numeric_limits<double>::infinity();
+            }
+            break;
+          }
+          case ReprojectionErrorType::ANGULAR:
+            observation_error = RadToDeg(CalculateAngularReprojectionError(
+                point2D.xy, point3D.xyz, cam_from_world, camera));
+            break;
+        }
+        if (observation_error > max_error) {
+          act.dels.push_back(track_el);
+        } else {
+          error_sum += observation_error;
+        }
+      }
+      if (act.dels.size() >= tlen - 1) {
+        act.delete_point = true;
+      } else {
+        act.new_error = error_sum / static_cast<double>(tlen - act.dels.size());
+      }
+    }
+
+    size_t num_filtered_observations = 0;
+    for (const FilterAction& act : actions) {
+      if (!reconstruction_.ExistsPoint3D(act.point3D_id)) {
+        continue;
+      }
+      if (act.delete_point) {
+        num_filtered_observations +=
+            reconstruction_.Point3D(act.point3D_id).track.Length();
+        DeletePoint3D(act.point3D_id);
+      } else {
+        if (!act.dels.empty()) {
+          num_filtered_observations += act.dels.size();
+          for (const auto& track_el : act.dels) {
+            DeleteObservation(track_el.image_id, track_el.point2D_idx);
+          }
+        }
+        reconstruction_.Point3D(act.point3D_id).error = act.new_error;
+      }
+    }
+    return num_filtered_observations;
+  }
+#endif
+
+  size_t num_filtered_observations = 0;
+
+  for (const auto point3D_id : point3D_ids) {
+    if (!reconstruction_.ExistsPoint3D(point3D_id)) {
+      continue;
+    }
+
+    struct Point3D& point3D = reconstruction_.Point3D(point3D_id);
+
+    if (point3D.track.Length() < 2) {
+      num_filtered_observations += point3D.track.Length();
+      DeletePoint3D(point3D_id);
+      continue;
+    }
+
+    double error_sum = 0.0;
+    std::vector<TrackElement> track_els_to_delete;
+
+    for (const auto& track_el : point3D.track.Elements()) {
+      const Image& image = reconstruction_.Image(track_el.image_id);
+      const Camera& camera = *image.CameraPtr();
+      const Point2D& point2D = image.Point2D(track_el.point2D_idx);
+
+      // Each case reports observation_error in the same units as max_error
+      // (pixels, normalized chord length, or degrees). Degenerate observations
+      // that must always be filtered report an infinite error.
+      double observation_error = 0.0;
+      switch (error_type) {
+        case ReprojectionErrorType::PIXEL:
+          observation_error = std::sqrt(CalculateSquaredReprojectionError(
+              point2D.xy, point3D.xyz, image.CamFromWorld(), camera));
+          break;
+        case ReprojectionErrorType::NORMALIZED: {
+          const Eigen::Vector3d point3D_in_cam =
+              image.CamFromWorld() * point3D.xyz;
+          if (camera.IsPerspective()) {
+            constexpr double kMinDepth = 1e-12;
+            const std::optional<Eigen::Vector2d> cam_point =
+                camera.CamFromImg(point2D.xy);
+            observation_error =
+                (point3D_in_cam.z() >= kMinDepth && cam_point.has_value())
+                    ? (point3D_in_cam.hnormalized().head<2>() - *cam_point)
+                          .norm()
+                    : std::numeric_limits<double>::infinity();
+          } else {
+            // Omnidirectional cameras (e.g. EQUIRECTANGULAR) have no pinhole
+            // z-divide and legitimately observe points behind the local +Z
+            // axis, so the cheirality gate and 2D CamFromImg above do not
+            // apply. Compare unit bearings instead (chord distance ~= angle for
+            // small errors, consistent with the normalized threshold).
+            const std::optional<Eigen::Vector3d> cam_ray =
+                camera.CamRayFromImg(point2D.xy);
+            observation_error =
+                cam_ray.has_value()
+                    ? (point3D_in_cam.normalized() - *cam_ray).norm()
+                    : std::numeric_limits<double>::infinity();
+          }
+          break;
+        }
+        case ReprojectionErrorType::ANGULAR:
+          observation_error = RadToDeg(CalculateAngularReprojectionError(
+              point2D.xy, point3D.xyz, image.CamFromWorld(), camera));
+          break;
+      }
+
+      if (observation_error > max_error) {
+        track_els_to_delete.push_back(track_el);
+      } else {
+        error_sum += observation_error;
+      }
+    }
+
+    if (track_els_to_delete.size() >= point3D.track.Length() - 1) {
+      num_filtered_observations += point3D.track.Length();
+      DeletePoint3D(point3D_id);
+    } else {
+      num_filtered_observations += track_els_to_delete.size();
+      for (const auto& track_el : track_els_to_delete) {
+        DeleteObservation(track_el.image_id, track_el.point2D_idx);
+      }
+      point3D.error = error_sum / point3D.track.Length();
+    }
+  }
+
+  return num_filtered_observations;
+}
+
+void ObservationManager::RegisterFrame(const frame_t frame_id) {
+  const Frame& frame = reconstruction_.Frame(frame_id);
+  for (const data_t& data_id : frame.ImageIds()) {
+    Image& image = reconstruction_.Image(data_id.id);
+    const auto num_points2D = image.NumPoints2D();
+    for (point2D_t point2D_idx = 0; point2D_idx < num_points2D; ++point2D_idx) {
+      if (correspondence_graph_) {
+        const auto corr_range =
+            correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
+        for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
+          image_stats_[corr->image_id].num_visible_correspondences += 1;
+        }
+      }
+    }
+  }
+  reconstruction_.RegisterFrame(frame_id);
+  reg_frame_ids_.insert(frame_id);
+}
+
+void ObservationManager::DeRegisterFrame(const frame_t frame_id) {
+  const Frame& frame = reconstruction_.Frame(frame_id);
+  for (const data_t& data_id : frame.ImageIds()) {
+    Image& image = reconstruction_.Image(data_id.id);
+    const auto num_points2D = image.NumPoints2D();
+    for (point2D_t point2D_idx = 0; point2D_idx < num_points2D; ++point2D_idx) {
+      if (correspondence_graph_) {
+        const auto corr_range =
+            correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
+        for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
+          auto& stats = image_stats_[corr->image_id];
+          THROW_CHECK_GT(stats.num_visible_correspondences, 0)
+              << "Visible correspondences underflow for image "
+              << corr->image_id << " when deregistering frame " << frame_id;
+          stats.num_visible_correspondences -= 1;
+        }
+      }
+      if (image.Point2D(point2D_idx).HasPoint3D()) {
+        DeleteObservation(data_id.id, point2D_idx);
+      }
+    }
+  }
+  reconstruction_.DeRegisterFrame(frame_id);
+  reg_frame_ids_.erase(frame_id);
+}
+
+std::vector<frame_t> ObservationManager::FindFramesToFilter(
+    const double min_focal_length_ratio,
+    const double max_focal_length_ratio,
+    const double max_extra_param,
+    const int min_num_observations) const {
+  std::vector<frame_t> frame_ids;
+  for (const frame_t frame_id : reconstruction_.RegFrameIds()) {
+    const Frame& frame = reconstruction_.Frame(frame_id);
+    bool bogus_camera = false;
+    int num_observations = 0;
+    for (const data_t& data_id : frame.ImageIds()) {
+      const Image& image = reconstruction_.Image(data_id.id);
+      num_observations += image.NumPoints3D();
+      if (image.CameraPtr()->HasBogusParams(min_focal_length_ratio,
+                                            max_focal_length_ratio,
+                                            max_extra_param)) {
+        bogus_camera = true;
+        break;
+      }
+    }
+    if (bogus_camera || num_observations < min_num_observations) {
+      frame_ids.push_back(frame_id);
+    }
+  }
+  return frame_ids;
+}
+
+std::ostream& operator<<(std::ostream& stream,
+                         const ObservationManager& obs_manager) {
+  stream << "ObservationManager(reconstruction=" << obs_manager.reconstruction_
+         << ", correspondence_graph=";
+  if (obs_manager.correspondence_graph_ == nullptr) {
+    stream << "null";
+  } else {
+    stream << obs_manager.correspondence_graph_;
+  }
+  stream << ")";
+  return stream;
+}
+
+}  // namespace colmap

@@ -1,0 +1,5 @@
+# A blank context line in a unified diff is a single space.
+third_party/cuNLS-Windows/*.patch text eol=lf -whitespace
+*.cmd text eol=crlf
+*.ico binary
+*.png binary

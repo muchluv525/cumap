@@ -1,0 +1,76 @@
+# Custom files
+.python-version
+LocalConfig.cmake
+src/colmap/util/version.cc
+CMakeUserPresets.json
+.clangd
+compile_commands.json
+.claude/settings.local.json
+AGENTS.override.md
+
+# Custom directories
+/studio/
+.idea/
+.vscode
+.vs
+.DS_Store
+.cache
+build*/
+install*/
+data/
+benchmark/reconstruction/data/
+benchmark/reconstruction/runs/
+doc/_build
+doc/node_modules/
+doc/playwright-report/
+doc/_static/viewer/
+doc/test-results/
+vcpkg_installed/
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+*.pyc
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Fortran module files
+*.mod
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# backup files
+*~
+*.orig
+
+# cuMAP local workloads, generated SDK files and per-user tooling
+/bin/
+/work/
+/reports/
+/runs/
+/HANDOFF.md
+/.codex/
+/.agents/
+/third_party/cuNLS-Windows/sdk-src/
+/tools/benchmark/benchmark.local.yaml
+__pycache__/
+.venv/
+.env
